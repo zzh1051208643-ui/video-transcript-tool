@@ -1,5 +1,5 @@
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, scrolledtext
 import subprocess
 import threading
 import os
@@ -31,8 +31,8 @@ class VideoDownloader:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("视频下载工具 v1.6")
-        self.root.geometry("580x450")
-        self.root.resizable(False, False)
+        self.root.geometry("580x620")
+        self.root.resizable(False, True)
         self.root.configure(bg="#f5f5f5")
 
         cfg = self._load_config()
@@ -41,6 +41,7 @@ class VideoDownloader:
         self.dy_cookies   = cfg["dy_cookies"]
         self.xhs_cookies  = cfg["xhs_cookies"]
         self.downloading  = False
+        self.extracting   = False
         self.ffmpeg_path  = None
         self.format_map   = {}
 
@@ -110,6 +111,12 @@ class VideoDownloader:
                                        activebackground="#388E3C", activeforeground="white")
         self.download_btn.pack(side="right", padx=(6, 0), ipady=6)
 
+        self.extract_btn = tk.Button(url_row, text="📋 提取文案", command=self.extract_text,
+                                      bg="#F57C00", fg="white", font=("微软雅黑", 9),
+                                      relief="flat", cursor="hand2",
+                                      activebackground="#E65100", activeforeground="white")
+        self.extract_btn.pack(side="right", padx=(6, 0), ipady=6)
+
         # 画质
         q_row = tk.Frame(body, bg="#f5f5f5")
         q_row.pack(fill="x", pady=(0, 8))
@@ -170,6 +177,23 @@ class VideoDownloader:
         self.status_var = tk.StringVar(value="⏳ 正在检查运行环境，请稍候...")
         tk.Label(body, textvariable=self.status_var, bg="#f5f5f5", font=("微软雅黑", 9),
                  fg="#444", wraplength=532, justify="left").pack(anchor="w")
+
+        # ── 文案区域 ─────────────────────────────────────────
+        sep = tk.Frame(body, bg="#e0e0e0", height=1)
+        sep.pack(fill="x", pady=(10, 6))
+
+        txt_hdr = tk.Frame(body, bg="#f5f5f5")
+        txt_hdr.pack(fill="x")
+        tk.Label(txt_hdr, text="提取的文案", bg="#f5f5f5",
+                 font=("微软雅黑", 9, "bold"), fg="#333").pack(side="left")
+        tk.Button(txt_hdr, text="复制全文", command=self._copy_text,
+                  bg="#546E7A", fg="white", font=("微软雅黑", 8),
+                  relief="flat", cursor="hand2", pady=2, padx=8).pack(side="right")
+
+        self.text_area = scrolledtext.ScrolledText(
+            body, font=("微软雅黑", 9), relief="solid", bd=1,
+            bg="white", wrap="word", height=9, state="disabled")
+        self.text_area.pack(fill="both", expand=True, pady=(4, 0))
 
     def _ck_display(self, path):
         if path and os.path.exists(path):
@@ -637,6 +661,84 @@ class VideoDownloader:
             "导出一次后可长期使用（约1个月有效期）。"
         )
         messagebox.showinfo("如何获取抖音 Cookies", msg)
+
+    def extract_text(self):
+        if self.extracting:
+            return
+        raw = self.url_var.get().strip()
+        if not raw:
+            messagebox.showwarning("提示", "请先粘贴视频链接")
+            return
+        url = self._extract_url(raw)
+        if not url:
+            messagebox.showwarning("提示", "未能识别链接，请检查是否包含 http 地址")
+            return
+        self.url_var.set(url)
+        self.extracting = True
+        self.extract_btn.config(state="disabled", text="提取中…")
+        self.set_status("⏳ 正在提取文案，请稍候…")
+        threading.Thread(target=self._do_extract, args=(url,), daemon=True).start()
+
+    def _do_extract(self, url):
+        try:
+            cmd = [sys.executable, "-m", "yt_dlp",
+                   "--dump-json", "--no-playlist",
+                   "--encoding", "utf-8", url]
+            ck = self._get_cookie_args(url)
+            if ck is None:
+                ck = []
+            cmd += ck
+            r = subprocess.run(cmd, capture_output=True, text=True,
+                               encoding="utf-8", errors="ignore",
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            if r.returncode != 0 or not r.stdout.strip():
+                err = r.stderr.strip()[:200] if r.stderr else "无输出"
+                self.root.after(0, lambda: self._set_text(f"❌ 提取失败：{err}"))
+                self.set_status("❌ 文案提取失败")
+                return
+
+            # yt-dlp 可能输出多行 JSON（播放列表），取最后一行
+            last_json = [l for l in r.stdout.strip().splitlines() if l.startswith("{")]
+            data = json.loads(last_json[-1]) if last_json else {}
+
+            title       = data.get("title", "")
+            description = data.get("description") or ""
+            uploader    = data.get("uploader") or data.get("channel") or ""
+            upload_date = data.get("upload_date", "")
+            if upload_date and len(upload_date) == 8:
+                upload_date = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
+
+            parts = []
+            if title:       parts.append(f"【标题】{title}")
+            if uploader:    parts.append(f"【作者】{uploader}")
+            if upload_date: parts.append(f"【日期】{upload_date}")
+            if description:
+                parts.append(f"\n【文案】\n{description.strip()}")
+            text = "\n".join(parts) if parts else "未找到文案内容（该平台可能不提供描述）"
+            self.root.after(0, lambda: self._set_text(text))
+            self.set_status("✅ 文案提取完成")
+        except Exception as e:
+            self.root.after(0, lambda: self._set_text(f"❌ 出错：{e}"))
+            self.set_status(f"❌ 提取失败：{e}")
+        finally:
+            self.extracting = False
+            self.root.after(0, lambda: self.extract_btn.config(
+                state="normal", text="📋 提取文案"))
+
+    def _set_text(self, text):
+        self.text_area.config(state="normal")
+        self.text_area.delete("1.0", "end")
+        self.text_area.insert("1.0", text)
+        self.text_area.config(state="disabled")
+
+    def _copy_text(self):
+        text = self.text_area.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo("提示", "还没有提取到文案，请先点「📋 提取文案」")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.set_status("✅ 已复制到剪贴板")
 
     def set_status(self, text):
         self.root.after(0, lambda: self.status_var.set(text))
