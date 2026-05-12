@@ -680,50 +680,110 @@ class VideoDownloader:
         threading.Thread(target=self._do_extract, args=(url,), daemon=True).start()
 
     def _do_extract(self, url):
+        import tempfile, shutil
+        tmp_dir = tempfile.mkdtemp(prefix="vd_extract_")
         try:
-            cmd = [sys.executable, "-m", "yt_dlp",
-                   "--dump-json", "--no-playlist",
-                   "--encoding", "utf-8", url]
-            ck = self._get_cookie_args(url)
-            if ck is None:
-                ck = []
-            cmd += ck
-            r = subprocess.run(cmd, capture_output=True, text=True,
-                               encoding="utf-8", errors="ignore",
-                               creationflags=subprocess.CREATE_NO_WINDOW)
-            if r.returncode != 0 or not r.stdout.strip():
-                err = r.stderr.strip()[:200] if r.stderr else "无输出"
-                self.root.after(0, lambda: self._set_text(f"❌ 提取失败：{err}"))
-                self.set_status("❌ 文案提取失败")
+            ck = self._get_cookie_args(url) or []
+
+            # ── Step 1: 尝试直接获取平台字幕 ────────────────
+            self.set_status("⏳ 尝试获取平台字幕…")
+            cmd_sub = [sys.executable, "-m", "yt_dlp",
+                       "--write-auto-subs", "--write-subs",
+                       "--sub-langs", "zh.*,zh-Hans,zh-CN,zh-Hant,en",
+                       "--sub-format", "vtt/srt/best",
+                       "--skip-download", "--no-playlist",
+                       "-o", os.path.join(tmp_dir, "%(id)s.%(ext)s"),
+                       url] + ck
+            subprocess.run(cmd_sub, capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+
+            for fname in os.listdir(tmp_dir):
+                if fname.endswith((".vtt", ".srt")):
+                    sub_text = self._parse_subtitle(os.path.join(tmp_dir, fname))
+                    if sub_text:
+                        self.root.after(0, lambda t=sub_text: self._set_text(t))
+                        self.set_status("✅ 文案提取完成（来源：平台字幕）")
+                        return
+
+            # ── Step 2: 下载音频 → Whisper 语音识别 ─────────
+            self.set_status("⏳ 无平台字幕，正在下载音频…")
+            cmd_audio = [sys.executable, "-m", "yt_dlp",
+                         "-f", "bestaudio/best", "-x",
+                         "--audio-format", "mp3", "--no-playlist",
+                         "-o", os.path.join(tmp_dir, "audio.%(ext)s"),
+                         url] + ck
+            subprocess.run(cmd_audio, capture_output=True,
+                           creationflags=subprocess.CREATE_NO_WINDOW)
+
+            audio_files = [f for f in os.listdir(tmp_dir)
+                           if f.startswith("audio.") and
+                           f.split(".")[-1] in ("mp3", "m4a", "opus", "webm", "wav")]
+            if not audio_files:
+                self.root.after(0, lambda: self._set_text("❌ 音频下载失败，请检查链接或 Cookies"))
+                self.set_status("❌ 音频下载失败")
                 return
 
-            # yt-dlp 可能输出多行 JSON（播放列表），取最后一行
-            last_json = [l for l in r.stdout.strip().splitlines() if l.startswith("{")]
-            data = json.loads(last_json[-1]) if last_json else {}
+            audio_path = os.path.join(tmp_dir, audio_files[0])
+            self.set_status("⏳ 安装语音识别依赖（首次约1-2分钟）…")
 
-            title       = data.get("title", "")
-            description = data.get("description") or ""
-            uploader    = data.get("uploader") or data.get("channel") or ""
-            upload_date = data.get("upload_date", "")
-            if upload_date and len(upload_date) == 8:
-                upload_date = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
+            try:
+                from faster_whisper import WhisperModel
+            except ImportError:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "-q", "faster-whisper"],
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                from faster_whisper import WhisperModel
 
-            parts = []
-            if title:       parts.append(f"【标题】{title}")
-            if uploader:    parts.append(f"【作者】{uploader}")
-            if upload_date: parts.append(f"【日期】{upload_date}")
-            if description:
-                parts.append(f"\n【文案】\n{description.strip()}")
-            text = "\n".join(parts) if parts else "未找到文案内容（该平台可能不提供描述）"
-            self.root.after(0, lambda: self._set_text(text))
-            self.set_status("✅ 文案提取完成")
+            self.set_status("⏳ 加载识别模型（首次需下载约244MB，请耐心等待）…")
+            model = WhisperModel("small", device="cpu", compute_type="int8")
+
+            self.set_status("⏳ 正在识别语音，较长视频需要几分钟…")
+            segments, _ = model.transcribe(audio_path, beam_size=5)
+            text = "".join(seg.text for seg in segments).strip()
+
+            if text:
+                self.root.after(0, lambda t=text: self._set_text(t))
+                self.set_status("✅ 语音识别完成")
+            else:
+                self.root.after(0, lambda: self._set_text("未识别到语音内容"))
+                self.set_status("⚠️ 未识别到语音")
+
         except Exception as e:
             self.root.after(0, lambda: self._set_text(f"❌ 出错：{e}"))
-            self.set_status(f"❌ 提取失败：{e}")
+            self.set_status(f"❌ 失败：{e}")
         finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             self.extracting = False
             self.root.after(0, lambda: self.extract_btn.config(
                 state="normal", text="📋 提取文案"))
+
+    def _parse_subtitle(self, path):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                content = f.read()
+            # 去掉 VTT 头
+            content = re.sub(r"WEBVTT[^\n]*\n", "", content)
+            # 去掉时间戳行
+            content = re.sub(
+                r"\d{1,2}:\d{2}:\d{2}[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}:\d{2}[.,]\d{3}[^\n]*\n",
+                "", content)
+            content = re.sub(
+                r"\d{1,2}:\d{2}[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}[.,]\d{3}[^\n]*\n",
+                "", content)
+            # 去掉 SRT 序号行和 HTML 标签
+            content = re.sub(r"^\d+\s*$", "", content, flags=re.MULTILINE)
+            content = re.sub(r"<[^>]+>", "", content)
+            # 去重行（VTT 滚动字幕会重复）
+            lines, seen = [], set()
+            for line in content.splitlines():
+                line = line.strip()
+                if line and line not in seen:
+                    seen.add(line)
+                    lines.append(line)
+            result = "\n".join(lines)
+            return result if len(result) > 10 else None
+        except Exception:
+            return None
 
     def _set_text(self, text):
         self.text_area.config(state="normal")
