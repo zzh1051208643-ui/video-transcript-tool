@@ -16,6 +16,7 @@ DEFAULTS = {
     "bili_cookies": r"F:\b站直播\bilibili_cookies.txt",
     "dy_cookies":   r"F:\b站直播\douyin_cookies.txt",
     "xhs_cookies":  r"F:\b站直播\xhs_cookies.txt",
+    "groq_api_key": "",
 }
 
 # 平台识别：域名关键词 → cookies key
@@ -30,8 +31,8 @@ PLATFORM_MAP = [
 class VideoDownloader:
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("视频下载工具 v1.6")
-        self.root.geometry("580x620")
+        self.root.title("视频下载工具 v1.7")
+        self.root.geometry("580x690")
         self.root.resizable(False, True)
         self.root.configure(bg="#f5f5f5")
 
@@ -40,8 +41,10 @@ class VideoDownloader:
         self.bili_cookies = cfg["bili_cookies"]
         self.dy_cookies   = cfg["dy_cookies"]
         self.xhs_cookies  = cfg["xhs_cookies"]
-        self.downloading  = False
-        self.extracting   = False
+        self.groq_api_key  = cfg["groq_api_key"]
+        self.download_type = tk.StringVar(value="both")
+        self.downloading   = False
+        self.extracting    = False
         self.ffmpeg_path  = None
         self.format_map   = {}
 
@@ -69,6 +72,7 @@ class VideoDownloader:
                     "bili_cookies": self.bili_cookies,
                     "dy_cookies":   self.dy_cookies,
                     "xhs_cookies":  self.xhs_cookies,
+                    "groq_api_key": self.groq_api_key,
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
@@ -116,6 +120,15 @@ class VideoDownloader:
                                       relief="flat", cursor="hand2",
                                       activebackground="#E65100", activeforeground="white")
         self.extract_btn.pack(side="right", padx=(6, 0), ipady=6)
+
+        # 下载类型
+        type_row = tk.Frame(body, bg="#f5f5f5")
+        type_row.pack(fill="x", pady=(0, 6))
+        tk.Label(type_row, text="下载类型：", bg="#f5f5f5", font=("微软雅黑", 9), fg="#666").pack(side="left")
+        for label, val in [("🎵 仅音频", "audio"), ("🎬 仅画面", "video"), ("📦 音频+画面", "both")]:
+            tk.Radiobutton(type_row, text=label, variable=self.download_type, value=val,
+                           bg="#f5f5f5", font=("微软雅黑", 9), activebackground="#f5f5f5",
+                           command=self._on_type_change).pack(side="left", padx=(0, 10))
 
         # 画质
         q_row = tk.Frame(body, bg="#f5f5f5")
@@ -166,6 +179,21 @@ class VideoDownloader:
         tk.Label(ck3, text="  （点击选择，各平台分开配置）",
                  bg="#f5f5f5", font=("微软雅黑", 8), fg="#999").pack(side="left")
 
+        # Groq API Key
+        gk_row = tk.Frame(body, bg="#f5f5f5")
+        gk_row.pack(fill="x", pady=(0, 10))
+        tk.Label(gk_row, text="Groq API Key：", bg="#f5f5f5", font=("微软雅黑", 9),
+                 fg="#666", width=13, anchor="w").pack(side="left")
+        self.groq_key_var = tk.StringVar(value=self.groq_api_key)
+        groq_entry = tk.Entry(gk_row, textvariable=self.groq_key_var,
+                              font=("微软雅黑", 9), show="*",
+                              relief="solid", bd=1, bg="white", width=40)
+        groq_entry.pack(side="left")
+        groq_entry.bind("<FocusOut>", self._save_groq_key)
+        groq_entry.bind("<Return>",   self._save_groq_key)
+        tk.Label(gk_row, text="  ⚡ 填入后极速识别",
+                 bg="#f5f5f5", font=("微软雅黑", 8), fg="#43A047").pack(side="left")
+
         # 进度条
         style = ttk.Style()
         style.configure("green.Horizontal.TProgressbar", troughcolor="#e0e0e0", background="#43A047")
@@ -194,6 +222,20 @@ class VideoDownloader:
             body, font=("微软雅黑", 9), relief="solid", bd=1,
             bg="white", wrap="word", height=9, state="disabled")
         self.text_area.pack(fill="both", expand=True, pady=(4, 0))
+
+    def _on_type_change(self):
+        if self.download_type.get() == "audio":
+            self.quality_box.config(state="disabled")
+            self.quality_var.set("最高音质")
+            self.fetch_btn.config(state="disabled")
+        else:
+            self.quality_box.config(state="readonly")
+            self.quality_var.set("自动最高画质")
+            self.fetch_btn.config(state="normal")
+
+    def _save_groq_key(self, event=None):
+        self.groq_api_key = self.groq_key_var.get().strip()
+        self._save_config()
 
     def _ck_display(self, path):
         if path and os.path.exists(path):
@@ -571,10 +613,21 @@ class VideoDownloader:
             return None
 
     def _build_base_cmd(self, fmt):
-        cmd = [sys.executable, "-m", "yt_dlp",
-               "-f", fmt, "--merge-output-format", "mp4",
-               "-o", os.path.join(self.save_path, "%(title)s.%(ext)s"),
-               "--no-playlist", "--encoding", "utf-8", "--newline"]
+        dtype = self.download_type.get()
+        out = os.path.join(self.save_path, "%(title)s.%(ext)s")
+        if dtype == "audio":
+            cmd = [sys.executable, "-m", "yt_dlp",
+                   "-f", "bestaudio/best", "-x", "--audio-format", "mp3",
+                   "-o", out, "--no-playlist", "--encoding", "utf-8", "--newline"]
+        elif dtype == "video":
+            video_fmt = fmt.split("+")[0] if "+" in fmt else fmt
+            cmd = [sys.executable, "-m", "yt_dlp",
+                   "-f", video_fmt,
+                   "-o", out, "--no-playlist", "--encoding", "utf-8", "--newline"]
+        else:
+            cmd = [sys.executable, "-m", "yt_dlp",
+                   "-f", fmt, "--merge-output-format", "mp4",
+                   "-o", out, "--no-playlist", "--encoding", "utf-8", "--newline"]
         if self.ffmpeg_path and self.ffmpeg_path != "ffmpeg":
             cmd += ["--ffmpeg-location", self.ffmpeg_path]
         return cmd
@@ -584,7 +637,13 @@ class VideoDownloader:
         try:
             selected = self.quality_var.get()
             fmt_id = self.format_map.get(selected)
-            fmt = f"{fmt_id}+bestaudio/best" if fmt_id else "bestvideo+bestaudio/best"
+            dtype = self.download_type.get()
+            if dtype == "audio":
+                fmt = "bestaudio/best"
+            elif dtype == "video":
+                fmt = fmt_id if fmt_id else "bestvideo[ext=mp4]/bestvideo"
+            else:
+                fmt = f"{fmt_id}+bestaudio/best" if fmt_id else "bestvideo+bestaudio/best"
 
             # 抖音：打开网页手动下载
             if any(d in url for d in ["douyin.com", "v.douyin.com"]):
@@ -724,22 +783,23 @@ class VideoDownloader:
                 return
 
             audio_path = os.path.join(tmp_dir, audio_files[0])
-            self.set_status("⏳ 安装语音识别依赖（首次约1-2分钟）…")
 
-            try:
-                from faster_whisper import WhisperModel
-            except ImportError:
-                subprocess.check_call(
-                    [sys.executable, "-m", "pip", "install", "-q", "faster-whisper"],
-                    creationflags=subprocess.CREATE_NO_WINDOW)
-                from faster_whisper import WhisperModel
-
-            self.set_status("⏳ 加载识别模型（首次需下载约244MB，请耐心等待）…")
-            model = WhisperModel("small", device="cpu", compute_type="int8")
-
-            self.set_status("⏳ 正在识别语音，较长视频需要几分钟…")
-            segments, _ = model.transcribe(audio_path, beam_size=5)
-            text = "".join(seg.text for seg in segments).strip()
+            if self.groq_api_key:
+                text = self._transcribe_with_groq(audio_path)
+            else:
+                self.set_status("⏳ 安装语音识别依赖（首次约1-2分钟）…")
+                try:
+                    from faster_whisper import WhisperModel
+                except ImportError:
+                    subprocess.check_call(
+                        [sys.executable, "-m", "pip", "install", "-q", "faster-whisper"],
+                        creationflags=subprocess.CREATE_NO_WINDOW)
+                    from faster_whisper import WhisperModel
+                self.set_status("⏳ 加载识别模型（首次需下载约244MB，请耐心等待）…")
+                model = WhisperModel("small", device="cpu", compute_type="int8")
+                self.set_status("⏳ 正在识别语音，较长视频需要几分钟…")
+                segments, _ = model.transcribe(audio_path, beam_size=5, language=None)
+                text = "".join(seg.text for seg in segments).strip()
 
             if text:
                 self.root.after(0, lambda t=text: self._set_text(t))
@@ -756,6 +816,27 @@ class VideoDownloader:
             self.extracting = False
             self.root.after(0, lambda: self.extract_btn.config(
                 state="normal", text="📋 提取文案"))
+
+    def _transcribe_with_groq(self, audio_path):
+        try:
+            import requests
+        except ImportError:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "requests"],
+                           capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            import requests
+        self.set_status("⏳ 正在调用 Groq 极速识别…")
+        with open(audio_path, "rb") as f:
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {self.groq_api_key}"},
+                files={"file": (os.path.basename(audio_path), f, "audio/mpeg")},
+                data={"model": "whisper-large-v3-turbo",
+                      "response_format": "text"},
+                timeout=60,
+            )
+        if resp.status_code == 200:
+            return resp.text.strip()
+        raise Exception(f"Groq API 错误 {resp.status_code}: {resp.text[:200]}")
 
     def _parse_subtitle(self, path):
         try:
