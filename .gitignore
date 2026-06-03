@@ -1,0 +1,28 @@
+# 配置 / 密钥（双保险，虽然实际配置在 %APPDATA% 而非此处）
+config.json
+*.cookies.txt
+*_cookies.txt
+cookies.txt
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 临时 / 日志
+*.log
+*.tmp
+scan_log.txt
+
+# 系统
+Thumbs.db
+.DS_Store
+desktop.ini
+
+# 下载产物 / 媒体
+*.mp4
+*.mp3
+*.srt
+*.wav
+*.m4a
