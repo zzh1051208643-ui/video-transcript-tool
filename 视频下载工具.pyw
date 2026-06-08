@@ -6,6 +6,7 @@ import os
 import sys
 import re
 import json
+import time
 import tempfile
 
 try:
@@ -27,6 +28,22 @@ DEFAULTS = {
     "dy_cookies":   r"F:\b站直播\douyin_cookies.txt",
     "xhs_cookies":  r"F:\b站直播\xhs_cookies.txt",
     "groq_api_key": "",
+    "obsidian_vault":  r"F:\Obsidian\知识库!",
+    "obsidian_subdir": "视频文案",
+    "record_dir": r"F:\b站直播\录制",
+    "screen_quality": "标准 (24fps)",
+    "live_chunk_sec": 3,      # 实时字幕分块秒数，越小越快（但更碎、更费API）
+    "overlay_font_size": 17,
+    "overlay_font_family": "微软雅黑",
+    "overlay_bg": "#141414",
+    "overlay_fg": "#FFFFFF",
+    "overlay_border": "#38BDF8",
+    "overlay_width": 0,        # 0=自动(屏宽70%)
+    "overlay_height": 120,
+    "overlay_alpha": 88,       # 透明度百分比
+    "overlay_lines": 3,        # 显示最近几句
+    "overlay_x": -1,           # -1=底部居中
+    "overlay_y": -1,
 }
 
 # 平台识别：域名关键词 → cookies key
@@ -37,13 +54,56 @@ PLATFORM_MAP = [
     (["xiaohongshu.com", "xhslink.com"],  "file",    "xhs_cookies"),
 ]
 
+# 录屏画质档位 → (帧率, 质量值 crf/cq；越小越清晰)
+SCREEN_Q = {
+    "流畅 (15fps·最省资源)": (15, 26),
+    "标准 (24fps)":          (24, 23),
+    "高清 (30fps)":          (30, 20),
+    "超清 (60fps)":          (60, 18),
+}
+
+
+class _ToolTip:
+    """鼠标悬停时显示说明气泡"""
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.tip = None
+        widget.bind("<Enter>", self._show, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def _show(self, _e=None):
+        if self.tip or not self.text:
+            return
+        x = self.widget.winfo_rootx() + 16
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        try:
+            tw.attributes("-topmost", True)
+        except Exception:
+            pass
+        tk.Label(tw, text=self.text, justify="left", bg="#1F2937", fg="white",
+                 font=("微软雅黑", 9), relief="solid", bd=0,
+                 padx=10, pady=7, wraplength=320).pack()
+
+    def _hide(self, _e=None):
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
 
 class VideoDownloader:
     def __init__(self):
         self.root = TkinterDnD.Tk() if _HAS_DND else tk.Tk()
         self.root.withdraw()                      # 先隐藏，避免白屏/黑屏闪烁
         self.root.title("视频文案我全要 v1.7")
-        self.root.geometry("580x860")
+        self.root.geometry("580x1050")
         self.root.resizable(False, True)
         self.root.configure(bg="#f5f5f5")
 
@@ -53,6 +113,25 @@ class VideoDownloader:
         self.dy_cookies   = cfg["dy_cookies"]
         self.xhs_cookies  = cfg["xhs_cookies"]
         self.groq_api_key  = cfg["groq_api_key"]
+        self.obsidian_vault  = cfg["obsidian_vault"]
+        self.obsidian_subdir = cfg["obsidian_subdir"]
+        self.record_dir      = cfg["record_dir"]
+        self.screen_quality  = cfg["screen_quality"]
+        self._has_nvenc      = None
+        self._live_chunk     = cfg["live_chunk_sec"]
+        self.ov = {
+            "font_size":   cfg["overlay_font_size"],
+            "font_family": cfg["overlay_font_family"],
+            "bg":          cfg["overlay_bg"],
+            "fg":          cfg["overlay_fg"],
+            "border":      cfg["overlay_border"],
+            "width":       cfg["overlay_width"],
+            "height":      cfg["overlay_height"],
+            "alpha":       cfg["overlay_alpha"],
+            "lines":       cfg["overlay_lines"],
+            "x":           cfg["overlay_x"],
+            "y":           cfg["overlay_y"],
+        }
         self.download_type = tk.StringVar(value="both")
         self.downloading   = False
         self.extracting    = False
@@ -60,6 +139,16 @@ class VideoDownloader:
         self.format_map      = {}
         self.local_file_paths = []
         self._last_segments = []   # [{file, path, segments: [(start, end, text)]}]
+        self.recording = False
+        self._record_path = None
+        self.live_on = False
+        self._live_q = None
+        self._overlay = None
+        self._overlay_lines = []
+        self.screen_recording = False
+        self._screen_proc = None
+        self._screen_vid = None
+        self._screen_aud = None
 
         self.setup_ui()
         self.root.update_idletasks()              # 确保所有控件渲染完毕
@@ -89,9 +178,28 @@ class VideoDownloader:
                     "dy_cookies":   self.dy_cookies,
                     "xhs_cookies":  self.xhs_cookies,
                     "groq_api_key": self.groq_api_key,
+                    "obsidian_vault":  self.obsidian_vault,
+                    "obsidian_subdir": self.obsidian_subdir,
+                    "record_dir":      self.record_dir,
+                    "screen_quality":  self.screen_quality,
+                    "live_chunk_sec":  self._live_chunk,
+                    "overlay_font_size":   self.ov["font_size"],
+                    "overlay_font_family": self.ov["font_family"],
+                    "overlay_bg":          self.ov["bg"],
+                    "overlay_fg":          self.ov["fg"],
+                    "overlay_border":      self.ov["border"],
+                    "overlay_width":       self.ov["width"],
+                    "overlay_height":      self.ov["height"],
+                    "overlay_alpha":       self.ov["alpha"],
+                    "overlay_lines":       self.ov["lines"],
+                    "overlay_x":           self.ov["x"],
+                    "overlay_y":           self.ov["y"],
                 }, f, ensure_ascii=False, indent=2)
         except Exception:
             pass
+
+    def _tip(self, widget, text):
+        _ToolTip(widget, text)
 
     # ── UI ───────────────────────────────────────────────
     def setup_ui(self):
@@ -137,10 +245,13 @@ class VideoDownloader:
                    expand=expand, pady=(0, 8))
             return f
 
-        def sec_title(parent, text):
-            tk.Label(parent, text=text, bg=CARD,
-                     font=("微软雅黑", 9, "bold"), fg=TXT
-                     ).pack(anchor="w", pady=(0, 8))
+        def sec_title(parent, text, accent=HDR):
+            f = tk.Frame(parent, bg=CARD)
+            f.pack(fill="x", pady=(0, 10))
+            tk.Frame(f, bg=accent, width=4, height=17).pack(side="left", padx=(0, 8))
+            tk.Label(f, text=text, bg=CARD,
+                     font=("微软雅黑", 10, "bold"), fg=TXT).pack(side="left")
+            return f
 
         def row(parent):
             f = tk.Frame(parent, bg=CARD)
@@ -149,7 +260,7 @@ class VideoDownloader:
 
         # ── 卡片①：在线提取 ──────────────────────────────────
         c1 = card(outer)
-        sec_title(c1, "在线提取")
+        sec_title(c1, "🔗 在线提取（粘贴链接）", BLUE)
 
         url_row = row(c1)
         self.url_var = tk.StringVar()
@@ -158,23 +269,26 @@ class VideoDownloader:
         self.url_entry.pack(side="left", fill="x", expand=True, ipady=5)
         self.url_entry.bind("<Return>", lambda e: self.start_download())
 
-        self.fetch_btn = tk.Button(url_row, text="获取画质", command=self.fetch_formats,
-                                    bg=NEU, fg="white", font=("微软雅黑", 9),
-                                    relief="flat", cursor="hand2",
-                                    activebackground=NEU_H, activeforeground="white")
-        self.fetch_btn.pack(side="right", padx=(5, 0), ipady=5)
-
-        self.download_btn = tk.Button(url_row, text="⬇ 下载", command=self.start_download,
-                                       bg=BLUE, fg="white", font=("微软雅黑", 9, "bold"),
-                                       relief="flat", cursor="hand2",
-                                       activebackground=BLUE_H, activeforeground="white")
-        self.download_btn.pack(side="right", padx=(5, 0), ipady=5)
-
-        self.extract_btn = tk.Button(url_row, text="📋 提取文案", command=self.extract_text,
-                                      bg=VIOL, fg="white", font=("微软雅黑", 9),
+        abf = tk.Frame(url_row, bg=CARD)
+        abf.pack(side="right", padx=(6, 0))
+        self.extract_btn = tk.Button(abf, text="📋 提取文案", command=self.extract_text,
+                                     bg=VIOL, fg="white", font=("微软雅黑", 9),
+                                     relief="flat", cursor="hand2",
+                                     activebackground=VIOL_H, activeforeground="white")
+        self.download_btn = tk.Button(abf, text="⬇ 下载", command=self.start_download,
+                                      bg=BLUE, fg="white", font=("微软雅黑", 9, "bold"),
                                       relief="flat", cursor="hand2",
-                                      activebackground=VIOL_H, activeforeground="white")
-        self.extract_btn.pack(side="right", padx=(5, 0), ipady=5)
+                                      activebackground=BLUE_H, activeforeground="white")
+        self.fetch_btn = tk.Button(abf, text="获取画质", command=self.fetch_formats,
+                                   bg=NEU, fg="white", font=("微软雅黑", 9),
+                                   relief="flat", cursor="hand2",
+                                   activebackground=NEU_H, activeforeground="white")
+        for i, b in enumerate((self.extract_btn, self.download_btn, self.fetch_btn)):
+            b.grid(row=0, column=i, padx=(0 if i == 0 else 5, 0), ipady=5, sticky="ew")
+            abf.columnconfigure(i, weight=1, uniform="topbtn")
+        self._tip(self.extract_btn, "粘贴链接 → 自动取字幕，没字幕就下音频用 AI 识别成文字。\n适合 B站/YouTube 等普通视频；会员/充电视频拿不全，请用下方「捕获」。")
+        self._tip(self.download_btn, "把链接里的视频下载到本地。\n可在下方选「类型」(仅音频/仅画面/音视频)和「画质」。")
+        self._tip(self.fetch_btn, "先解析这个链接有哪些清晰度，再到下方「画质」里选择，然后点下载。")
 
         # 下载类型 + 画质（同一行）
         opt_row = row(c1)
@@ -204,7 +318,7 @@ class VideoDownloader:
 
         # ── 卡片②：账号配置 ───────────────────────────────────
         c2 = card(outer)
-        sec_title(c2, "账号 & 密钥")
+        sec_title(c2, "🔑 账号 & 密钥", NEU)
 
         ck1 = row(c2)
         tk.Label(ck1, text="B站 Cookies", bg=CARD, font=("微软雅黑", 9),
@@ -213,6 +327,7 @@ class VideoDownloader:
                                        bg=CARD, font=("微软雅黑", 9), fg=BLUE, cursor="hand2")
         self.bili_ck_label.pack(side="left")
         self.bili_ck_label.bind("<Button-1>", lambda e: self.choose_cookies("bili"))
+        self._tip(self.bili_ck_label, "点击选择 B站 cookies.txt 文件。\n下载/提取需要登录或会员的 B站 视频时需要它。")
 
         ck3 = row(c2)
         tk.Label(ck3, text="小红书 Cookies", bg=CARD, font=("微软雅黑", 9),
@@ -221,6 +336,7 @@ class VideoDownloader:
                                       bg=CARD, font=("微软雅黑", 9), fg=BLUE, cursor="hand2")
         self.xhs_ck_label.pack(side="left")
         self.xhs_ck_label.bind("<Button-1>", lambda e: self.choose_cookies("xhs"))
+        self._tip(self.xhs_ck_label, "点击选择小红书 cookies.txt 文件。\n提取小红书内容时需要它。")
         tk.Label(ck3, text="  点击选择", bg=CARD,
                  font=("微软雅黑", 8), fg="#CBD5E1").pack(side="left")
 
@@ -246,7 +362,7 @@ class VideoDownloader:
 
         # ── 卡片③：本地提取 ───────────────────────────────────
         c3 = card(outer)
-        sec_title(c3, "本地提取（视频 / 音频 / 截图）")
+        sec_title(c3, "📁 本地提取（视频 / 音频 / 截图）", VIOL)
 
         self.drop_zone = tk.Label(
             c3,
@@ -283,19 +399,24 @@ class VideoDownloader:
         ctrl = tk.Frame(list_outer, bg=CARD)
         ctrl.pack(side="right", padx=(6, 0), anchor="n", pady=1)
         _cb = dict(font=("微软雅黑", 9), relief="flat", cursor="hand2", width=3)
-        tk.Button(ctrl, text="↑", command=self._move_up,
-                  bg="#C7D2FE", fg="#312E81", **_cb).pack(pady=(0, 2))
-        tk.Button(ctrl, text="↓", command=self._move_down,
-                  bg="#C7D2FE", fg="#312E81", **_cb).pack(pady=(0, 6))
-        tk.Button(ctrl, text="✕", command=self._remove_selected,
-                  bg="#FEE2E2", fg=RED, **_cb).pack()
+        up_b = tk.Button(ctrl, text="↑", command=self._move_up, bg="#C7D2FE", fg="#312E81", **_cb)
+        up_b.pack(pady=(0, 2))
+        dn_b = tk.Button(ctrl, text="↓", command=self._move_down, bg="#C7D2FE", fg="#312E81", **_cb)
+        dn_b.pack(pady=(0, 6))
+        rm_b = tk.Button(ctrl, text="✕", command=self._remove_selected, bg="#FEE2E2", fg=RED, **_cb)
+        rm_b.pack()
+        self._tip(up_b, "把选中的文件上移一位（影响识别顺序）")
+        self._tip(dn_b, "把选中的文件下移一位")
+        self._tip(rm_b, "从列表移除选中的文件")
 
         local_bottom = tk.Frame(c3, bg=CARD)
         local_bottom.pack(fill="x")
-        tk.Button(local_bottom, text="清空列表", command=self._clear_files,
+        clear_b = tk.Button(local_bottom, text="清空列表", command=self._clear_files,
                   bg=NEU, fg="white", font=("微软雅黑", 9),
                   relief="flat", cursor="hand2", padx=8, pady=4,
-                  activebackground=NEU_H, activeforeground="white").pack(side="left")
+                  activebackground=NEU_H, activeforeground="white")
+        clear_b.pack(side="left")
+        self._tip(clear_b, "清空上方待识别的文件列表（不会删除原文件）")
         self.local_btn = tk.Button(
             local_bottom, text="🎙️ 识别文案", command=self._start_local_transcribe,
             bg=VIOL, fg="white", font=("微软雅黑", 9),
@@ -303,6 +424,66 @@ class VideoDownloader:
             activebackground=VIOL_H, activeforeground="white",
         )
         self.local_btn.pack(side="right")
+        self._tip(self.local_btn, "把列表里的文件转成文字：\n视频/音频→语音识别；图片/截图→OCR。\n支持多文件批量，有进度条。")
+
+        # ── 卡片④：捕获系统声音 / 画面 ─────────────────────────
+        c_cap = card(outer)
+        sec_title(c_cap, "🎧 捕获系统声音 / 画面", RED)
+        tk.Label(c_cap, text="会员/充电视频在线提取拿不全？播放视频后用这三种方式捕获 ▼",
+                 bg=CARD, fg=TXT2, font=("微软雅黑", 8)).pack(anchor="w", pady=(0, 8))
+
+        capg = tk.Frame(c_cap, bg=CARD)
+        capg.pack(fill="x")
+        for col in range(3):
+            capg.columnconfigure(col, weight=1)
+
+        def cap_col(col, text, color, color_h, cmd, caption, tip):
+            btn = tk.Button(capg, text=text, command=cmd, bg=color, fg="white",
+                            font=("微软雅黑", 10, "bold"), relief="flat", cursor="hand2",
+                            pady=7, activebackground=color_h, activeforeground="white")
+            btn.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 6, 0))
+            self._tip(btn, tip)   # 说明都在悬浮备注里，不再占用一行
+            return btn
+
+        self.record_btn = cap_col(
+            0, "🔴 录音", "#DC2626", "#B91C1C", self._toggle_record,
+            "录声音 → 自动识别",
+            "录电脑内部声音（不走麦克风，音质干净）。\n用法：点开始 → 播放视频 → 点停止 → 自动识别成文案。\n录音文件存到下方「保存到」文件夹，完成后自动打开该文件夹。\n适合：会员/充电视频拿文字。")
+        self.live_btn = cap_col(
+            1, "🎬 实时字幕", "#0EA5E9", "#0284C7", self._toggle_live,
+            "实时悬浮字幕",
+            "边播边出字幕，弹独立悬浮框：全屏可见、可拖动、拖边/拖角可调大小、⚙ 可调字号/字体/颜色/边框/透明度。\n停止后完整文稿在下方文案框，可复制/清洗/总结/存。\n多国语音自动识别；可在 config 改 live_chunk_sec 调快慢。需 Groq Key。")
+        self.screen_btn = cap_col(
+            2, "🎥 录屏", "#9333EA", "#7E22CE", self._toggle_screen_record,
+            "录完整 mp4",
+            "录整个屏幕画面 + 系统声音，存成完整 mp4。\n用法：点开始 → 播放 → 停止 → 自动合并保存到下方「保存到」文件夹（完成自动打开），并加入上方列表可识别。\n画质在下方「录屏画质」选；有 N卡自动用显卡编码(NVENC)省CPU。\n适合：完整存档会员视频。")
+
+        q_row = tk.Frame(c_cap, bg=CARD)
+        q_row.pack(fill="x", pady=(10, 0))
+        tk.Label(q_row, text="录屏画质：", bg=CARD, font=("微软雅黑", 9), fg=TXT2).pack(side="left")
+        self.screen_q_var = tk.StringVar(value=self.screen_quality)
+        q_box = ttk.Combobox(q_row, textvariable=self.screen_q_var,
+                             values=list(SCREEN_Q.keys()), state="readonly",
+                             width=18, font=("微软雅黑", 9))
+        q_box.pack(side="left")
+        def _on_q(_e=None):
+            self.screen_quality = self.screen_q_var.get()
+            self._save_config()
+        q_box.bind("<<ComboboxSelected>>", _on_q)
+        tk.Label(q_row, text="  帧率越高越流畅，越吃资源/文件越大", bg=CARD,
+                 font=("微软雅黑", 8), fg="#CBD5E1").pack(side="left")
+        self._tip(q_box, "录屏帧率/清晰度。\n有 N卡时高档位自动用显卡编码(NVENC)，几乎不占CPU。\n流畅=省资源；超清=最丝滑但最吃资源。")
+
+        rd_row = tk.Frame(c_cap, bg=CARD)
+        rd_row.pack(fill="x", pady=(6, 0))
+        tk.Label(rd_row, text="保存到：", bg=CARD, font=("微软雅黑", 9), fg=TXT2).pack(side="left")
+        self.record_dir_label = tk.Label(
+            rd_row, text=self.record_dir, bg=CARD, font=("微软雅黑", 9),
+            fg=BLUE, cursor="hand2")
+        self.record_dir_label.pack(side="left")
+        self.record_dir_label.bind("<Button-1>", self._choose_record_dir)
+        tk.Label(rd_row, text="  点击修改 · 完成后自动打开此文件夹", bg=CARD,
+                 font=("微软雅黑", 8), fg="#CBD5E1").pack(side="left")
 
         # ── 进度条 + 状态 ──────────────────────────────────────
         prog_wrap = tk.Frame(outer, bg=BG)
@@ -324,19 +505,32 @@ class VideoDownloader:
 
         txt_hdr = tk.Frame(c4, bg=CARD)
         txt_hdr.pack(fill="x", pady=(0, 6))
-        tk.Label(txt_hdr, text="提取的文案", bg=CARD,
-                 font=("微软雅黑", 9, "bold"), fg=TXT).pack(side="left")
-        tk.Button(txt_hdr, text="复制全文", command=self._copy_text,
-                  bg=NEU, fg="white", font=("微软雅黑", 8),
-                  relief="flat", cursor="hand2", pady=3, padx=8,
-                  activebackground=NEU_H, activeforeground="white").pack(side="right")
-        self.srt_btn = tk.Button(txt_hdr, text="📄 导出文案", command=self._export_srt,
-                                 bg="#CBD5E1", fg="white", font=("微软雅黑", 8),
-                                 relief="flat", cursor="hand2", pady=3, padx=8,
-                                 state="disabled",
-                                 activebackground=EME_H, activeforeground="white",
-                                 disabledforeground="white")
-        self.srt_btn.pack(side="right", padx=(0, 6))
+        tk.Frame(txt_hdr, bg=EME, width=4, height=17).pack(side="left", padx=(0, 8))
+        tk.Label(txt_hdr, text="📝 提取的文案", bg=CARD,
+                 font=("微软雅黑", 10, "bold"), fg=TXT).pack(side="left")
+        btf = tk.Frame(txt_hdr, bg=CARD)
+        btf.pack(side="right")
+        _tb = dict(fg="white", font=("微软雅黑", 8), relief="flat",
+                   cursor="hand2", pady=4, activeforeground="white")
+        self.srt_btn = tk.Button(btf, text="📄 导出", command=self._export_srt,
+                                 bg="#CBD5E1", state="disabled", activebackground=EME_H,
+                                 disabledforeground="white", **_tb)
+        self.obs_btn = tk.Button(btf, text="📥 存库", command=self._save_to_obsidian,
+                                 bg=BLUE, activebackground=BLUE_H, **_tb)
+        self.clean_btn = tk.Button(btf, text="✨ 清洗", command=self._clean_text,
+                                   bg=VIOL, activebackground=VIOL_H, **_tb)
+        self.sum_btn = tk.Button(btf, text="📝 总结", command=self._summarize,
+                                 bg=EME, activebackground=EME_H, **_tb)
+        copy_b = tk.Button(btf, text="📋 复制", command=self._copy_text,
+                           bg=NEU, activebackground=NEU_H, **_tb)
+        for i, b in enumerate((self.srt_btn, self.obs_btn, self.clean_btn, self.sum_btn, copy_b)):
+            b.grid(row=0, column=i, padx=2, sticky="ew")
+            btf.columnconfigure(i, weight=1, uniform="txtbtn")
+        self._tip(self.srt_btn, "导出带时间戳的 SRT 字幕文件（识别完成后才可用）。")
+        self._tip(self.obs_btn, "把文案框内容存进 Obsidian 知识库的「视频文案」文件夹，自动同步手机。")
+        self._tip(self.clean_btn, "AI 清洗：去掉「嗯啊这个」口水词、补标点、分段，让转写更干净。需 Groq Key。")
+        self._tip(self.sum_btn, "AI 快速总结：主旨 + 大纲，插到文案顶部。再点会替换旧摘要。需 Groq Key。")
+        self._tip(copy_b, "把文案框里的全部文字复制到剪贴板。")
 
         self.text_area = scrolledtext.ScrolledText(
             c4, font=("微软雅黑", 9), relief="solid", bd=1,
@@ -433,6 +627,536 @@ class VideoDownloader:
         self.local_file_paths = []
         self._refresh_file_list()
 
+    # ── 实时字幕（环回滚动分块 + Groq 实时识别，多国语音）──
+    def _toggle_live(self):
+        if self.live_on:
+            self._stop_live()
+        else:
+            self._start_live()
+
+    def _start_live(self):
+        if not self.groq_api_key:
+            messagebox.showwarning("需要 Groq Key", "实时字幕需要 Groq API Key（实时识别要够快）")
+            return
+        try:
+            import soundcard, numpy  # noqa
+        except ImportError:
+            self.set_status("⏳ 首次使用，安装录音组件中…")
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "-q", "soundcard", "numpy"],
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception as e:
+                messagebox.showerror("安装失败", f"录音组件安装失败：{e}")
+                return
+        import queue
+        self._live_q = queue.Queue()
+        self.live_on = True
+        self.live_btn.config(text="⏹ 停止字幕", bg="#16A34A", activebackground="#15803D")
+        self._set_text("")
+        self._overlay_lines = []
+        self._create_caption_overlay()
+        self.set_status("🎬 实时字幕中…（悬浮框已弹出，可拖动；全屏看视频也能看到）")
+        threading.Thread(target=self._live_recorder, daemon=True).start()
+        threading.Thread(target=self._live_transcriber, daemon=True).start()
+
+    def _stop_live(self):
+        self.live_on = False
+        self._destroy_caption_overlay()
+        self.live_btn.config(text="🎬 实时字幕", bg="#0EA5E9", activebackground="#0284C7")
+        self.set_status("✅ 实时字幕已停止，文稿在下方（可复制 / 清洗 / 总结 / 存Obsidian）")
+
+    # ── 实时字幕悬浮框（置顶，全屏可见，可拖动，样式可调）──
+    def _create_caption_overlay(self):
+        ov = tk.Toplevel(self.root)
+        ov.overrideredirect(True)
+        ov.attributes("-topmost", True)
+        bg = self.ov["bg"]
+        ov.configure(bg=self.ov["border"])         # 外层=边框色
+
+        inner = tk.Frame(ov, bg=bg)                # 内层=内容，留出边框
+        inner.pack(fill="both", expand=True, padx=3, pady=3)
+
+        bar = tk.Frame(inner, bg=bg)
+        bar.pack(fill="x")
+        tk.Label(bar, text="🎬 实时字幕  （拖边可调大小）", bg=bg, fg="#7dd3fc",
+                 font=("微软雅黑", 9)).pack(side="left", padx=(12, 0), pady=2)
+        close = tk.Label(bar, text="✕ 停止", bg=bg, fg="#f87171",
+                         font=("微软雅黑", 9), cursor="hand2")
+        close.pack(side="right", padx=10, pady=2)
+        close.bind("<Button-1>", lambda e: self._stop_live())
+        gear = tk.Label(bar, text="⚙ 设置", bg=bg, fg="#9ca3af",
+                        font=("微软雅黑", 9), cursor="hand2")
+        gear.pack(side="right", padx=4, pady=2)
+        gear.bind("<Button-1>", lambda e: self._open_overlay_settings())
+
+        lbl = tk.Label(inner, text="（等待声音…播放视频即可）", bg=bg, fg=self.ov["fg"],
+                       wraplength=400, justify="left", anchor="w")
+        lbl.pack(fill="both", expand=True, padx=16, pady=(2, 10))
+
+        # ── 边缘检测 + 拖动/缩放 ──
+        EDGE = 8
+
+        def _zone(e):
+            x = e.x_root - ov.winfo_rootx()
+            y = e.y_root - ov.winfo_rooty()
+            w, h = ov.winfo_width(), ov.winfo_height()
+            return (x < EDGE, x > w - EDGE, y < EDGE, y > h - EDGE)  # l,r,t,b
+
+        def _on_motion(e):
+            l, r, t, b = _zone(e)
+            if (l and t) or (r and b):
+                cur = "size_nw_se"
+            elif (r and t) or (l and b):
+                cur = "size_ne_sw"
+            elif l or r:
+                cur = "sb_h_double_arrow"
+            elif t or b:
+                cur = "sb_v_double_arrow"
+            else:
+                cur = "fleur"
+            try:
+                ov.config(cursor=cur)
+            except Exception:
+                ov.config(cursor="")
+
+        def _on_press(e):
+            ov._sx, ov._sy = e.x_root, e.y_root
+            ov._sw, ov._sh = ov.winfo_width(), ov.winfo_height()
+            ov._ox, ov._oy = ov.winfo_x(), ov.winfo_y()
+            ov._zone = _zone(e)
+
+        def _on_drag(e):
+            dx = e.x_root - ov._sx
+            dy = e.y_root - ov._sy
+            l, r, t, b = ov._zone
+            if not any((l, r, t, b)):              # 中间→移动
+                nx, ny = ov._ox + dx, ov._oy + dy
+                ov.geometry(f"+{nx}+{ny}")
+                self.ov["x"], self.ov["y"] = nx, ny
+                return
+            nw, nh, nx, ny = ov._sw, ov._sh, ov._ox, ov._oy
+            if r:
+                nw = max(220, ov._sw + dx)
+            if b:
+                nh = max(60, ov._sh + dy)
+            if l:
+                nw = max(220, ov._sw - dx); nx = ov._ox + (ov._sw - nw)
+            if t:
+                nh = max(60, ov._sh - dy); ny = ov._oy + (ov._sh - nh)
+            ov.geometry(f"{nw}x{nh}+{nx}+{ny}")
+            self.ov["width"], self.ov["height"] = nw, nh
+            self.ov["x"], self.ov["y"] = nx, ny
+            try:
+                self._overlay_lbl.config(wraplength=nw - 32)
+            except Exception:
+                pass
+
+        for wdg in (ov, inner, bar, lbl):
+            wdg.bind("<Motion>", _on_motion)
+            wdg.bind("<Button-1>", _on_press)
+            wdg.bind("<B1-Motion>", _on_drag)
+
+        self._overlay = ov
+        self._overlay_inner = inner
+        self._overlay_bar = bar
+        self._overlay_lbl = lbl
+        self._apply_overlay_style()
+
+    def _apply_overlay_style(self):
+        ov = self._overlay
+        if ov is None:
+            return
+        o = self.ov
+        sw, sh = ov.winfo_screenwidth(), ov.winfo_screenheight()
+        w = int(o["width"]) if o["width"] and o["width"] > 0 else int(sw * 0.7)
+        h = int(o["height"])
+        x = int(o["x"]) if o["x"] is not None and o["x"] >= 0 else (sw - w) // 2
+        y = int(o["y"]) if o["y"] is not None and o["y"] >= 0 else sh - h - 90
+        ov.geometry(f"{w}x{h}+{x}+{y}")
+        try:
+            ov.attributes("-alpha", max(0.2, min(1.0, o["alpha"] / 100.0)))
+        except Exception:
+            pass
+        ov.configure(bg=o["border"])               # 边框色
+        self._overlay_inner.configure(bg=o["bg"])
+        self._overlay_bar.configure(bg=o["bg"])
+        for c in self._overlay_bar.winfo_children():
+            try:
+                c.configure(bg=o["bg"])
+            except Exception:
+                pass
+        self._overlay_lbl.configure(
+            bg=o["bg"], fg=o["fg"], wraplength=w - 32,
+            font=(o["font_family"], int(o["font_size"]), "bold"))
+
+    def _destroy_caption_overlay(self):
+        ov = self._overlay
+        if ov is not None:
+            try:
+                ov.destroy()
+            except Exception:
+                pass
+        self._overlay = None
+        self._save_config()       # 记住位置/样式
+
+    def _update_overlay(self, line):
+        if self._overlay is None:
+            return
+        self._overlay_lines.append(line)
+        n = max(1, int(self.ov["lines"]))
+        self._overlay_lines = self._overlay_lines[-n:]
+        try:
+            self._overlay_lbl.config(text="\n".join(self._overlay_lines))
+        except Exception:
+            pass
+
+    def _open_overlay_settings(self):
+        if self._overlay is None:
+            return
+        from tkinter import colorchooser
+        sw = self._overlay.winfo_screenwidth()
+        dlg = tk.Toplevel(self.root)
+        dlg.title("字幕悬浮框设置")
+        dlg.attributes("-topmost", True)
+        dlg.geometry("340x430")
+        dlg.configure(bg="white")
+
+        def slider(label, key, lo, hi, default):
+            row = tk.Frame(dlg, bg="white"); row.pack(fill="x", padx=16, pady=5)
+            tk.Label(row, text=label, width=6, anchor="w", bg="white").pack(side="left")
+            init = int(self.ov[key]) if self.ov[key] else default
+            var = tk.IntVar(value=init)
+            def on(v):
+                self.ov[key] = int(float(v)); self._apply_overlay_style()
+            tk.Scale(row, from_=lo, to=hi, orient="horizontal", variable=var,
+                     command=on, bg="white", highlightthickness=0).pack(
+                side="left", fill="x", expand=True)
+
+        slider("字号", "font_size", 10, 48, 17)
+        slider("行数", "lines", 1, 6, 3)
+        slider("宽度", "width", 400, sw, int(sw * 0.7))
+        slider("高度", "height", 60, 500, 120)
+        slider("透明度", "alpha", 30, 100, 88)
+
+        # 字体
+        frow = tk.Frame(dlg, bg="white"); frow.pack(fill="x", padx=16, pady=5)
+        tk.Label(frow, text="字体", width=6, anchor="w", bg="white").pack(side="left")
+        fam = ttk.Combobox(frow, values=["微软雅黑", "黑体", "宋体", "楷体", "Arial"],
+                           state="readonly")
+        fam.set(self.ov["font_family"]); fam.pack(side="left", fill="x", expand=True)
+        fam.bind("<<ComboboxSelected>>",
+                 lambda e: (self.ov.update(font_family=fam.get()), self._apply_overlay_style()))
+
+        # 颜色
+        crow = tk.Frame(dlg, bg="white"); crow.pack(fill="x", padx=16, pady=10)
+        bg_btn = tk.Button(crow, text="背景色", bg=self.ov["bg"], fg="white", width=8)
+        fg_btn = tk.Button(crow, text="字体色", bg=self.ov["fg"], fg="black", width=8)
+        bd_btn = tk.Button(crow, text="边框色", bg=self.ov["border"], fg="white", width=8)
+        def pick_bg():
+            c = colorchooser.askcolor(self.ov["bg"], parent=dlg)[1]
+            if c:
+                self.ov["bg"] = c; bg_btn.config(bg=c); self._apply_overlay_style()
+        def pick_fg():
+            c = colorchooser.askcolor(self.ov["fg"], parent=dlg)[1]
+            if c:
+                self.ov["fg"] = c; fg_btn.config(bg=c); self._apply_overlay_style()
+        def pick_bd():
+            c = colorchooser.askcolor(self.ov["border"], parent=dlg)[1]
+            if c:
+                self.ov["border"] = c; bd_btn.config(bg=c); self._apply_overlay_style()
+        bg_btn.config(command=pick_bg); fg_btn.config(command=pick_fg); bd_btn.config(command=pick_bd)
+        bg_btn.pack(side="left", padx=(0, 8)); fg_btn.pack(side="left", padx=(0, 8)); bd_btn.pack(side="left")
+
+        def done():
+            self._save_config(); dlg.destroy()
+        tk.Button(dlg, text="保存并关闭", command=done, bg="#10B981", fg="white",
+                  relief="flat", padx=12, pady=5).pack(pady=14)
+
+    def _live_recorder(self):
+        import soundcard as sc
+        try:
+            spk = sc.default_speaker()
+            mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
+            chunk = int(16000 * max(1, self._live_chunk))   # 可调块大小，越小越跟手
+            with mic.recorder(samplerate=16000, channels=1) as rec:
+                while self.live_on:
+                    data = rec.record(numframes=chunk)
+                    self._live_q.put(data.copy())
+        except Exception as e:
+            self.live_on = False
+            self.set_status(f"❌ 实时录音失败：{e}")
+            self.root.after(0, lambda: self.live_btn.config(
+                text="🎬 实时字幕", bg="#0EA5E9", activebackground="#0284C7"))
+
+    def _live_transcriber(self):
+        import numpy as np, io, wave
+        while self.live_on or (self._live_q and not self._live_q.empty()):
+            try:
+                data = self._live_q.get(timeout=0.5)
+            except Exception:
+                continue
+            if float(np.abs(data).max()) < 0.01:
+                continue   # 静音块跳过，省 API
+            ints = (np.clip(data[:, 0], -1, 1) * 32767).astype("<i2")
+            buf = io.BytesIO()
+            w = wave.open(buf, "wb")
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            w.writeframes(ints.tobytes()); w.close()
+            try:
+                text = self._groq_transcribe_bytes(buf.getvalue())
+            except Exception:
+                text = ""
+            if text:
+                self._append_text_line(text)
+
+    def _groq_transcribe_bytes(self, wav_bytes):
+        """把一段 WAV 字节发给 Groq 实时转写，自动检测语言，返回纯文本"""
+        import requests
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {self.groq_api_key}"},
+            files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
+            data={"model": "whisper-large-v3-turbo", "response_format": "text"},
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            return resp.text.strip()
+        return ""
+
+    def _append_text_line(self, line):
+        def _do():
+            self.text_area.config(state="normal")
+            cur = self.text_area.get("1.0", "end").strip()
+            self.text_area.insert("end", ("\n" if cur else "") + line)
+            self.text_area.see("end")
+            self.text_area.config(state="disabled")
+            self._update_overlay(line)          # 同步更新悬浮框
+        self.root.after(0, _do)
+
+    def _choose_record_dir(self, _e=None):
+        d = filedialog.askdirectory(initialdir=self.record_dir or self.save_path)
+        if d:
+            self.record_dir = d
+            self.record_dir_label.config(text=d if len(d) < 50 else "..." + d[-47:])
+            self._save_config()
+
+    def _open_folder(self, path):
+        try:
+            os.makedirs(path, exist_ok=True)
+            self.root.after(0, lambda: os.startfile(path))
+        except Exception:
+            pass
+
+    # ── 录屏（ffmpeg 录画面 + soundcard 录系统声音 → 合并）──
+    def _toggle_screen_record(self):
+        if self.screen_recording:
+            self._stop_screen_record()
+        else:
+            self._start_screen_record()
+
+    def _start_screen_record(self):
+        try:
+            import soundcard, numpy  # noqa
+        except ImportError:
+            self.set_status("⏳ 首次录屏，安装录音组件中…")
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "-q", "soundcard", "numpy"],
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception as e:
+                messagebox.showerror("安装失败", f"组件安装失败：{e}")
+                return
+        ffmpeg_exe = self.ffmpeg_path or "ffmpeg"
+        tmp = tempfile.gettempdir()
+        self._screen_vid = os.path.join(tmp, "screen_video.mp4")
+        self._screen_aud = os.path.join(tmp, "screen_audio.wav")
+        # 按所选画质构建编码参数；有 N卡用 NVENC（省CPU），否则 libx264
+        fps, q = SCREEN_Q.get(self.screen_quality, (24, 23))
+        if self._nvenc_available(ffmpeg_exe):
+            venc = ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr",
+                    "-cq", str(q), "-pix_fmt", "yuv420p"]
+            self._enc_name = "显卡NVENC"
+        else:
+            venc = ["-c:v", "libx264", "-preset", "ultrafast",
+                    "-crf", str(q), "-pix_fmt", "yuv420p"]
+            self._enc_name = "CPU x264"
+        try:
+            self._screen_proc = subprocess.Popen(
+                [ffmpeg_exe, "-y", "-f", "gdigrab", "-framerate", str(fps),
+                 "-i", "desktop"] + venc + [self._screen_vid],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
+        except Exception as e:
+            messagebox.showerror("录屏启动失败", str(e))
+            return
+        self.screen_recording = True
+        self.screen_btn.config(text="⏹ 停止录屏", bg="#16A34A", activebackground="#15803D")
+        self.set_status(f"🎥 录屏中…（{self.screen_quality} · {self._enc_name}，录完点「停止录屏」）")
+        threading.Thread(target=self._screen_audio_loop, args=(self._screen_aud,), daemon=True).start()
+
+    def _nvenc_available(self, ffmpeg_exe):
+        if self._has_nvenc is not None:
+            return self._has_nvenc
+        try:
+            r = subprocess.run([ffmpeg_exe, "-hide_banner", "-encoders"],
+                               capture_output=True, text=True, errors="ignore",
+                               creationflags=subprocess.CREATE_NO_WINDOW)
+            self._has_nvenc = "h264_nvenc" in (r.stdout + r.stderr)
+        except Exception:
+            self._has_nvenc = False
+        return self._has_nvenc
+
+    def _screen_audio_loop(self, path):
+        import soundcard as sc
+        import numpy as np
+        import wave
+        try:
+            spk = sc.default_speaker()
+            mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
+            w = wave.open(path, "wb")
+            w.setnchannels(2); w.setsampwidth(2); w.setframerate(44100)
+            with mic.recorder(samplerate=44100, channels=2) as rec:
+                while self.screen_recording:
+                    data = rec.record(numframes=4096)
+                    ints = (np.clip(data, -1, 1) * 32767).astype("<i2")
+                    w.writeframes(ints.tobytes())
+            w.close()
+        except Exception as e:
+            self.set_status(f"⚠️ 录屏声音出错：{e}")
+
+    def _stop_screen_record(self):
+        self.screen_recording = False     # 停止音频线程
+        self.screen_btn.config(text="🎥 录屏", bg="#9333EA", activebackground="#7E22CE",
+                               state="disabled")
+        self.set_status("⏳ 正在合并画面与声音…")
+        threading.Thread(target=self._finalize_screen_record, daemon=True).start()
+
+    def _finalize_screen_record(self):
+        import datetime
+        ffmpeg_exe = self.ffmpeg_path or "ffmpeg"
+        try:
+            # 优雅停止 ffmpeg：发 q，等它写完 mp4
+            try:
+                self._screen_proc.communicate(input=b"q", timeout=15)
+            except Exception:
+                try:
+                    self._screen_proc.terminate()
+                except Exception:
+                    pass
+            time.sleep(0.8)   # 等音频线程收尾写完 wav
+            save_dir = self.record_dir if self.record_dir else self.save_path
+            os.makedirs(save_dir, exist_ok=True)
+            out = os.path.join(save_dir,
+                               f"录屏_{datetime.datetime.now():%Y%m%d_%H%M%S}.mp4")
+            if not os.path.exists(self._screen_vid):
+                self.set_status("❌ 录屏失败：没有画面文件")
+                return
+            has_audio = os.path.exists(self._screen_aud) and os.path.getsize(self._screen_aud) > 1000
+            if has_audio:
+                cmd = [ffmpeg_exe, "-y", "-i", self._screen_vid, "-i", self._screen_aud,
+                       "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", out]
+            else:
+                cmd = [ffmpeg_exe, "-y", "-i", self._screen_vid, "-c:v", "copy", out]
+            r = subprocess.run(cmd, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            if r.returncode != 0 or not os.path.exists(out):
+                err = r.stderr.decode("utf-8", errors="ignore")[-200:]
+                self.set_status(f"❌ 合并失败：{err}")
+                return
+            # 清理临时
+            for p in (self._screen_vid, self._screen_aud):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
+            self.set_status(f"✅ 录屏已保存：{os.path.basename(out)}")
+            self._play_done_sound()
+            # 自动加入识别列表，方便直接提文案
+            self.local_file_paths.append(out)
+            self.root.after(0, self._refresh_file_list)
+            self._open_folder(save_dir)     # 完成后打开文件夹
+        except Exception as e:
+            self.set_status(f"❌ 录屏出错：{e}")
+        finally:
+            self.root.after(0, lambda: self.screen_btn.config(state="normal"))
+
+    # ── 录系统声音（WASAPI 环回，录电脑内部声音）──────────
+    def _toggle_record(self):
+        if self.recording:
+            self._stop_record()
+        else:
+            self._start_record()
+
+    def _start_record(self):
+        # 确保依赖
+        try:
+            import soundcard  # noqa
+            import numpy       # noqa
+        except ImportError:
+            self.set_status("⏳ 首次录音，安装录音组件中…")
+            try:
+                subprocess.check_call(
+                    [sys.executable, "-m", "pip", "install", "-q", "soundcard", "numpy"],
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception as e:
+                messagebox.showerror("安装失败", f"录音组件安装失败：{e}")
+                return
+        try:
+            os.makedirs(self.record_dir, exist_ok=True)
+        except Exception:
+            pass
+        _save_dir = self.record_dir if os.path.isdir(self.record_dir) else tempfile.gettempdir()
+        self._record_path = os.path.join(_save_dir,
+                                          f"录音_{__import__('datetime').datetime.now():%Y%m%d_%H%M%S}.wav")
+        self.recording = True
+        self.record_btn.config(text="⏹ 停止录音", bg="#16A34A", activebackground="#15803D")
+        self.set_status("🔴 录音中…（播放视频，录完点「停止录音」）")
+        threading.Thread(target=self._record_loop, args=(self._record_path,), daemon=True).start()
+
+    def _stop_record(self):
+        self.recording = False
+        self.record_btn.config(text="🔴 录音", bg="#DC2626", activebackground="#B91C1C")
+        self.set_status("⏳ 正在保存录音…")
+
+    def _record_loop(self, path):
+        import soundcard as sc
+        import numpy as np
+        import wave
+        try:
+            spk = sc.default_speaker()
+            mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
+            w = wave.open(path, "wb")
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+            written = 0
+            last_sec = -1
+            with mic.recorder(samplerate=16000, channels=1) as rec:
+                while self.recording:
+                    data = rec.record(numframes=4096)
+                    ints = (np.clip(data[:, 0], -1, 1) * 32767).astype("<i2")
+                    w.writeframes(ints.tobytes())
+                    written += len(ints)
+                    sec = written // 16000
+                    if sec != last_sec:
+                        last_sec = sec
+                        self.set_status(f"🔴 录音中… {sec // 60:02d}:{sec % 60:02d}（播放视频，录完点「停止录音」）")
+            w.close()
+            if written < 16000:   # 不足1秒视为无效
+                self.set_status("⚠️ 录音太短或没录到声音（确认视频在播放、有声音）")
+                return
+            # 加入列表并自动识别
+            self.local_file_paths.append(path)
+            self.root.after(0, self._refresh_file_list)
+            self.set_status(f"✅ 录音已保存（{last_sec // 60:02d}:{last_sec % 60:02d}），开始识别…")
+            self._open_folder(os.path.dirname(path))     # 完成后打开文件夹
+            self.root.after(0, self._start_local_transcribe)
+        except Exception as e:
+            self.recording = False
+            self.set_status(f"❌ 录音失败：{e}")
+            self.root.after(0, lambda: self.record_btn.config(
+                text="🔴 录音", bg="#DC2626", activebackground="#B91C1C"))
+            self.root.after(0, lambda: messagebox.showerror(
+                "录音失败", f"{e}\n\n提示：确保系统有默认播放设备（扬声器/耳机）"))
+
     def _start_local_transcribe(self):
         if self.extracting:
             return
@@ -451,6 +1175,38 @@ class VideoDownloader:
         self.set_status(f"⏳ 准备识别 {n} 个文件…")
         threading.Thread(target=self._do_transcribe_all, daemon=True).start()
 
+    # ── 进度条控制 ──────────────────────────────────────
+    def set_progress(self, pct):
+        """精确进度（0-100），自动切回 determinate 模式"""
+        pct = max(0, min(100, pct))
+        def _do():
+            try:
+                self.progress.stop()
+                self.progress.config(mode="determinate")
+            except Exception:
+                pass
+            self.progress_var.set(pct)
+        self.root.after(0, _do)
+
+    def pulse_start(self):
+        """无法测量进度时的滚动脉冲，表示「正在工作」"""
+        def _do():
+            try:
+                self.progress.config(mode="indeterminate")
+                self.progress.start(12)
+            except Exception:
+                pass
+        self.root.after(0, _do)
+
+    def pulse_stop(self):
+        def _do():
+            try:
+                self.progress.stop()
+                self.progress.config(mode="determinate")
+            except Exception:
+                pass
+        self.root.after(0, _do)
+
     def _do_transcribe_all(self):
         import shutil
         files = self.local_file_paths[:]
@@ -461,28 +1217,36 @@ class VideoDownloader:
         whisper_model = None   # 只加载一次，批量复用
 
         try:
+            self.set_progress(0)
             for i, file_path in enumerate(files, 1):
                 basename = os.path.basename(file_path)
+                base = (i - 1) / total * 100.0      # 本文件进度起点
+                span = 100.0 / total                # 本文件占总进度的份额
+                self.set_progress(base)
                 tmp_dir = tempfile.mkdtemp(prefix="vd_local_")
                 try:
                     ext = os.path.splitext(file_path)[1].lower()
 
                     # ── 图片 OCR 分支（结果统一附到最后）─────────────
                     if ext in IMAGE_EXTS:
+                        self.pulse_start()
                         if self.groq_api_key:
                             self.set_status(f"⏳ [{i}/{total}] Groq 视觉识别：{basename}")
                             text = self._ocr_with_groq(file_path)
                         else:
                             self.set_status(f"⏳ [{i}/{total}] 本地 OCR 识别：{basename}（首次需下载模型）")
                             text = self._ocr_with_easyocr(file_path)
+                        self.pulse_stop()
                         self._last_segments.append({"file": basename, "path": file_path, "segments": []})
                         image_results.append(f"🖼️ {basename}\n{text or '（未识别到文字）'}")
+                        self.set_progress(i / total * 100.0)
                         continue
 
                     if ext in AUDIO_EXTS:
                         audio_path = file_path
                     else:
                         self.set_status(f"⏳ [{i}/{total}] 提取音频：{basename}")
+                        self.pulse_start()
                         ffmpeg_exe = self.ffmpeg_path or "ffmpeg"
                         audio_path = os.path.join(tmp_dir, "audio.mp3")
                         result = subprocess.run(
@@ -492,6 +1256,7 @@ class VideoDownloader:
                             capture_output=True,
                             creationflags=subprocess.CREATE_NO_WINDOW,
                         )
+                        self.pulse_stop()
                         if result.returncode != 0 or not os.path.exists(audio_path):
                             err = result.stderr.decode("utf-8", errors="ignore")[-200:]
                             audio_results.append(f"▶ {basename}\n❌ 音频提取失败：{err}")
@@ -501,14 +1266,17 @@ class VideoDownloader:
 
                     if self.groq_api_key and file_mb <= 24:
                         self.set_status(f"⏳ [{i}/{total}] Groq 识别：{basename}")
+                        self.pulse_start()
                         text, segs = self._transcribe_with_groq(audio_path)
+                        self.pulse_stop()
                     elif self.groq_api_key and file_mb > 24:
                         self.set_status(f"⏳ [{i}/{total}] {basename} 较大（{file_mb:.0f}MB），分段用 Groq 识别…")
                         text, segs = self._transcribe_with_groq_chunked(
-                            audio_path, i, total, basename, tmp_dir)
+                            audio_path, i, total, basename, tmp_dir, base=base, span=span)
                     else:
                         if whisper_model is None:
                             self.set_status("⏳ 加载本地识别模型（首次约1-2分钟）…")
+                            self.pulse_start()
                             try:
                                 from faster_whisper import WhisperModel
                             except ImportError:
@@ -517,14 +1285,21 @@ class VideoDownloader:
                                     creationflags=subprocess.CREATE_NO_WINDOW)
                                 from faster_whisper import WhisperModel
                             whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
+                            self.pulse_stop()
                         self.set_status(f"⏳ [{i}/{total}] 本地识别：{basename}")
+                        dur = self._audio_duration(audio_path) or 0
                         segs_gen, _ = whisper_model.transcribe(audio_path, beam_size=5, language=None)
-                        segs_list = list(segs_gen)   # 先转 list，generator 只能消费一次
+                        segs_list = []
+                        for s in segs_gen:               # 边识别边按音频时长更新进度
+                            segs_list.append(s)
+                            if dur > 0:
+                                self.set_progress(base + span * min(1.0, s.end / dur))
                         text = "".join(s.text for s in segs_list).strip()
                         segs = [(s.start, s.end, s.text.strip()) for s in segs_list]
 
                     self._last_segments.append({"file": basename, "path": file_path, "segments": segs})
                     audio_results.append(f"▶ {basename}\n{text or '（未识别到语音）'}")
+                    self.set_progress(i / total * 100.0)
 
                 except Exception as e:
                     audio_results.append(f"▶ {basename}\n❌ 出错：{e}")
@@ -539,6 +1314,7 @@ class VideoDownloader:
                 parts.extend(image_results)
             combined = "\n\n".join(parts)
             self.root.after(0, lambda t=combined: self._set_text(t))
+            self.set_progress(100)
             self.set_status(f"✅ 全部识别完成，共 {total} 个文件")
             self._play_done_sound()
             has_segs = any(e["segments"] for e in self._last_segments)
@@ -553,6 +1329,7 @@ class VideoDownloader:
             self.root.after(0, lambda: self._set_text(f"❌ 批量识别出错：{e}"))
             self.set_status(f"❌ 失败：{e}")
         finally:
+            self.pulse_stop()
             self.extracting = False
             self.root.after(0, lambda: self.local_btn.config(state="normal", text="🎙️ 识别文案"))
             self.root.after(0, lambda: self.extract_btn.config(state="normal", text="📋 提取文案"))
@@ -1203,7 +1980,8 @@ class VideoDownloader:
             return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
         return 0.0
 
-    def _transcribe_with_groq_chunked(self, audio_path, idx, total, basename, tmp_dir):
+    def _transcribe_with_groq_chunked(self, audio_path, idx, total, basename, tmp_dir,
+                                      base=None, span=None):
         """长音频切成 10 分钟分段，逐段用 Groq 识别后按时间戳拼接，返回 (text, segments)"""
         import glob
         ffmpeg_exe = self.ffmpeg_path or "ffmpeg"
@@ -1212,6 +1990,7 @@ class VideoDownloader:
         CHUNK_SEC = 600   # 10 分钟一段，转 16kHz 单声道后每段仅几 MB
 
         self.set_status(f"⏳ [{idx}/{total}] 正在切分音频：{basename}")
+        self.pulse_start()                            # 切分阶段无法测量，先脉冲
         subprocess.run(
             [ffmpeg_exe, "-i", audio_path, "-ar", "16000", "-ac", "1",
              "-f", "segment", "-segment_time", str(CHUNK_SEC),
@@ -1219,15 +1998,17 @@ class VideoDownloader:
              os.path.join(chunk_dir, "chunk_%03d.mp3"), "-y"],
             capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        self.pulse_stop()
         chunks = sorted(glob.glob(os.path.join(chunk_dir, "chunk_*.mp3")))
         if not chunks:
             # 切分失败则退回整文件直接尝试（可能因超限报错）
             return self._transcribe_with_groq(audio_path)
 
+        n = len(chunks)
         all_text, all_segs = [], []
         offset = 0.0
         for ci, cpath in enumerate(chunks, 1):
-            self.set_status(f"⏳ [{idx}/{total}] Groq 分段识别 {ci}/{len(chunks)} 段：{basename}")
+            self.set_status(f"⏳ [{idx}/{total}] Groq 分段识别 {ci}/{n} 段：{basename}")
             try:
                 t, segs = self._transcribe_with_groq(cpath)
             except Exception as e:
@@ -1237,6 +2018,8 @@ class VideoDownloader:
             for (s, e, txt) in segs:
                 all_segs.append((s + offset, e + offset, txt))
             offset += self._audio_duration(cpath)
+            if base is not None and span is not None:   # 每段完成更新总进度
+                self.set_progress(base + span * (ci / n))
 
         return "".join(all_text).strip(), all_segs
 
@@ -1405,6 +2188,152 @@ class VideoDownloader:
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
         self.set_status("✅ 已复制到剪贴板")
+
+    # ── Groq 文本对话（清洗等通用文本任务）──────────────────
+    def _groq_chat(self, prompt, max_tokens=4096):
+        import requests
+        resp = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {self.groq_api_key}",
+                     "Content-Type": "application/json"},
+            json={"model": "llama-3.3-70b-versatile",
+                  "messages": [{"role": "user", "content": prompt}],
+                  "temperature": 0.3, "max_tokens": max_tokens},
+            timeout=60,
+        )
+        if resp.status_code == 200:
+            return resp.json()["choices"][0]["message"]["content"].strip()
+        raise Exception(f"Groq 错误 {resp.status_code}: {resp.text[:200]}")
+
+    # ── 文本清洗 ────────────────────────────────────────────
+    def _clean_text(self):
+        text = self.text_area.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo("提示", "还没有文案可清洗")
+            return
+        if not self.groq_api_key:
+            messagebox.showwarning("需要 Groq Key", "文本清洗需要在上方填入 Groq API Key")
+            return
+        self.clean_btn.config(state="disabled", text="清洗中…")
+        self.set_status("⏳ 正在用 AI 清洗文本…")
+        threading.Thread(target=self._do_clean, args=(text,), daemon=True).start()
+
+    def _do_clean(self, text):
+        try:
+            # 过长则分块清洗，避免超出上下文
+            chunk_size = 6000
+            blocks = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)]
+            cleaned_parts = []
+            for bi, block in enumerate(blocks, 1):
+                if len(blocks) > 1:
+                    self.set_status(f"⏳ AI 清洗中 {bi}/{len(blocks)} 段…")
+                prompt = (
+                    "下面是一段语音转写的文案，比较口语化、没有标点。请帮我清洗：\n"
+                    "1. 去掉「嗯、啊、那个、这个、就是说」等口水词和重复；\n"
+                    "2. 补全标点符号、合理分段；\n"
+                    "3. 不改变原意、不增删信息、不做总结。\n"
+                    "直接输出清洗后的正文，不要任何解释或前缀。\n\n" + block
+                )
+                cleaned_parts.append(self._groq_chat(prompt))
+            cleaned = "\n\n".join(cleaned_parts)
+            self.root.after(0, lambda c=cleaned: self._set_text(c))
+            self.set_status("✅ 文本清洗完成")
+            self._play_done_sound()
+        except Exception as e:
+            self.set_status(f"❌ 清洗失败：{e}")
+            self.root.after(0, lambda: messagebox.showerror("清洗失败", str(e)[:200]))
+        finally:
+            self.root.after(0, lambda: self.clean_btn.config(state="normal", text="✨ 清洗"))
+
+    # ── AI 快速总结 ─────────────────────────────────────────
+    def _summarize(self):
+        text = self.text_area.get("1.0", "end").strip()
+        # 去掉已有摘要，只统计正文
+        marker = "──────── 正文 ────────"
+        body_only = text.split(marker, 1)[1].strip() if marker in text else text
+        if not body_only:
+            messagebox.showinfo("提示", "还没有文案可总结")
+            return
+        if not self.groq_api_key:
+            messagebox.showwarning("需要 Groq Key", "AI 总结需要在上方填入 Groq API Key")
+            return
+        self.sum_btn.config(state="disabled", text="总结中…")
+        self.set_status("⏳ 正在用 AI 总结…")
+        threading.Thread(target=self._do_summarize, args=(body_only,), daemon=True).start()
+
+    def _do_summarize(self, text):
+        try:
+            # 过长先分段缩写再汇总（map-reduce）
+            if len(text) > 12000:
+                chunk_size = 8000
+                blocks = [text[i:i + chunk_size] for i in range(0, len(text), chunk_size)]
+                partials = []
+                for bi, b in enumerate(blocks, 1):
+                    self.set_status(f"⏳ 总结中 {bi}/{len(blocks)} 段…")
+                    partials.append(self._groq_chat("用一段话概括这部分内容的要点：\n" + b, max_tokens=400))
+                base = "\n".join(partials)
+            else:
+                base = text
+            prompt = (
+                "用中文总结下面的视频文案，按这个格式输出：\n"
+                "【主旨】一句话说清讲了什么\n"
+                "【大纲】3-6 条核心要点，每条一行，简洁\n"
+                "总共不超过 350 字，不要加别的解释。\n\n" + base
+            )
+            summary = self._groq_chat(prompt, max_tokens=800)
+            self.root.after(0, lambda s=summary: self._prepend_summary(s))
+            self.set_status("✅ 总结完成")
+            self._play_done_sound()
+        except Exception as e:
+            self.set_status(f"❌ 总结失败：{e}")
+            self.root.after(0, lambda: messagebox.showerror("总结失败", str(e)[:200]))
+        finally:
+            self.root.after(0, lambda: self.sum_btn.config(state="normal", text="📝 总结"))
+
+    def _prepend_summary(self, summary):
+        """把摘要放到文本区顶部；重复总结时替换旧摘要，正文不变"""
+        cur = self.text_area.get("1.0", "end").strip()
+        marker = "──────── 正文 ────────"
+        body = cur.split(marker, 1)[1].strip() if marker in cur else cur
+        new = f"📝 AI 摘要\n{summary}\n\n{marker}\n{body}"
+        self._set_text(new)
+
+    # ── 一键存进 Obsidian ───────────────────────────────────
+    def _save_to_obsidian(self):
+        text = self.text_area.get("1.0", "end").strip()
+        if not text:
+            messagebox.showinfo("提示", "还没有文案可保存")
+            return
+        vault = self.obsidian_vault
+        if not vault or not os.path.isdir(vault):
+            messagebox.showerror("Obsidian 库不存在",
+                                 f"配置的库路径无效：\n{vault}\n\n请在配置文件里修改 obsidian_vault")
+            return
+        try:
+            out_dir = os.path.join(vault, self.obsidian_subdir or "视频文案")
+            os.makedirs(out_dir, exist_ok=True)
+            # 用文案首行（去▶标记）当标题
+            first = text.splitlines()[0].lstrip("▶ ").strip()
+            title = re.sub(r'[\\/:*?"<>|]', "_", first)[:40] or "视频文案"
+            import datetime
+            today = datetime.date.today().isoformat()
+            fname = f"{today}_{title}.md"
+            path = os.path.join(out_dir, fname)
+            # 重名加序号
+            base, ext = os.path.splitext(path)
+            k = 1
+            while os.path.exists(path):
+                path = f"{base}_{k}{ext}"
+                k += 1
+            now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f"# {title}\n\n> 来源：视频文案我全要 · {now}\n\n---\n\n{text}\n")
+            self.set_status(f"✅ 已存入 Obsidian：{os.path.basename(path)}")
+            messagebox.showinfo("已存入 Obsidian",
+                                f"保存成功：\n{path}\n\n（在「{self.obsidian_subdir}」文件夹，会自动同步到手机）")
+        except Exception as e:
+            self.set_status(f"❌ 保存失败：{e}")
+            messagebox.showerror("保存失败", str(e)[:200])
 
     def set_status(self, text):
         self.root.after(0, lambda: self.status_var.set(text))
