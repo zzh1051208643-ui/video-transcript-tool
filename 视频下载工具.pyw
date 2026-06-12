@@ -31,8 +31,16 @@ DEFAULTS = {
     "obsidian_vault":  r"F:\Obsidian\知识库!",
     "obsidian_subdir": "视频文案",
     "record_dir": r"F:\b站直播\录制",
+    "transcript_dir": r"F:\b站直播\文案",
     "screen_quality": "标准 (24fps)",
+    "accounts_collapsed": False,   # 账号&密钥卡片是否收起
+    "dark_mode": False,            # 深色模式
+    "window_geometry": "",         # 记住窗口大小/位置
     "live_chunk_sec": 3,      # 实时字幕分块秒数，越小越快（但更碎、更费API）
+    "live_engine": "auto",    # 实时字幕引擎：auto=有GPU优先本地/否则云端，local=强制本地，groq=强制云端
+    "live_model": "large-v3-turbo",  # 本地whisper模型：tiny/base/small/medium/large-v3/large-v3-turbo
+    "live_language": "auto",  # 实时字幕语言：auto=自动(首段锁定)/zh中文/en英文/ja日文…，锁定可大幅提准
+    "live_beam": 5,           # 解码束宽，越大越准越慢（1最快、5较准）
     "overlay_font_size": 17,
     "overlay_font_family": "微软雅黑",
     "overlay_bg": "#141414",
@@ -103,11 +111,15 @@ class VideoDownloader:
         self.root = TkinterDnD.Tk() if _HAS_DND else tk.Tk()
         self.root.withdraw()                      # 先隐藏，避免白屏/黑屏闪烁
         self.root.title("视频文案我全要 v1.7")
-        self.root.geometry("580x1050")
-        self.root.resizable(False, True)
-        self.root.configure(bg="#f5f5f5")
+        self.root.resizable(True, True)
+        self.root.minsize(560, 600)
 
         cfg = self._load_config()
+        self.dark_mode = cfg["dark_mode"]
+        self._cancel = False
+        self.root.geometry(cfg["window_geometry"] if cfg["window_geometry"] else "580x1130")
+        self.root.configure(bg="#1E1E2E" if self.dark_mode else "#f5f5f5")
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.save_path    = cfg["save_path"]
         self.bili_cookies = cfg["bili_cookies"]
         self.dy_cookies   = cfg["dy_cookies"]
@@ -116,9 +128,21 @@ class VideoDownloader:
         self.obsidian_vault  = cfg["obsidian_vault"]
         self.obsidian_subdir = cfg["obsidian_subdir"]
         self.record_dir      = cfg["record_dir"]
+        self.transcript_dir  = cfg["transcript_dir"]
         self.screen_quality  = cfg["screen_quality"]
+        self.accounts_collapsed = cfg["accounts_collapsed"]
         self._has_nvenc      = None
         self._live_chunk     = cfg["live_chunk_sec"]
+        self.live_engine     = cfg["live_engine"]
+        self.live_model      = cfg["live_model"]
+        self.live_language   = cfg["live_language"]
+        self.live_beam       = cfg["live_beam"]
+        self._live_lang      = None          # 自动模式下锁定的语言
+        self._whisper_model  = None          # 本地whisper模型(懒加载)
+        self._whisper_failed = False         # 本地引擎是否已确认不可用
+        self._whisper_device = None          # "GPU"/"CPU"
+        self._whisper_lock   = threading.Lock()
+        self._cuda_dll_done  = False
         self.ov = {
             "font_size":   cfg["overlay_font_size"],
             "font_family": cfg["overlay_font_family"],
@@ -149,6 +173,7 @@ class VideoDownloader:
         self._screen_proc = None
         self._screen_vid = None
         self._screen_aud = None
+        self._batch_win = None
 
         self.setup_ui()
         self.root.update_idletasks()              # 确保所有控件渲染完毕
@@ -181,8 +206,16 @@ class VideoDownloader:
                     "obsidian_vault":  self.obsidian_vault,
                     "obsidian_subdir": self.obsidian_subdir,
                     "record_dir":      self.record_dir,
+                    "transcript_dir":  self.transcript_dir,
                     "screen_quality":  self.screen_quality,
+                    "accounts_collapsed": self.accounts_collapsed,
+                    "dark_mode": self.dark_mode,
+                    "window_geometry": self.root.geometry(),
                     "live_chunk_sec":  self._live_chunk,
+                    "live_engine":     self.live_engine,
+                    "live_model":      self.live_model,
+                    "live_language":   self.live_language,
+                    "live_beam":       self.live_beam,
                     "overlay_font_size":   self.ov["font_size"],
                     "overlay_font_family": self.ov["font_family"],
                     "overlay_bg":          self.ov["bg"],
@@ -203,10 +236,15 @@ class VideoDownloader:
 
     # ── UI ───────────────────────────────────────────────
     def setup_ui(self):
-        # ── 调色板 ──────────────────────────────────────────
-        BG      = "#F4F6FB"   # 应用背景
-        CARD    = "#FFFFFF"   # 卡片白
-        HDR     = "#2C3470"   # 标题栏深靛蓝
+        # ── 调色板（明/暗两套）──────────────────────────────
+        if self.dark_mode:
+            BG="#1E1E2E"; CARD="#2A2A3C"; HDR="#181825"
+            TXT="#E5E7EB"; TXT2="#9CA3AF"; BORD="#3F3F50"
+            FIELD="#33334A"; SEL="#44445A"; HINT="#6B7280"
+        else:
+            BG="#F4F6FB"; CARD="#FFFFFF"; HDR="#2C3470"
+            TXT="#1E293B"; TXT2="#64748B"; BORD="#E2E8F0"
+            FIELD="#FFFFFF"; SEL="#EDE9FE"; HINT="#CBD5E1"
         BLUE    = "#3B82F6"   # 下载/获取（天蓝）
         BLUE_H  = "#2563EB"
         VIOL    = "#7C3AED"   # 文案/识别（紫罗兰）
@@ -216,9 +254,7 @@ class VideoDownloader:
         NEU     = "#64748B"   # 中性操作
         NEU_H   = "#475569"
         RED     = "#EF4444"   # 删除
-        TXT     = "#1E293B"   # 主文字
-        TXT2    = "#64748B"   # 次文字
-        BORD    = "#E2E8F0"   # 卡片边框
+        self._FIELD = FIELD; self._SEL = SEL   # 供其它方法用
 
         self.root.configure(bg=BG)
 
@@ -229,9 +265,14 @@ class VideoDownloader:
         tk.Label(header, text="🎬  视频文案我全要",
                  font=("微软雅黑", 13, "bold"), bg=HDR, fg="white"
                  ).pack(side="left", padx=20, pady=14)
-        tk.Label(header, text="支持 B站 · YouTube · 抖音 · 小红书 等数百个网站",
+        theme_btn = tk.Label(header, text="🌙" if not self.dark_mode else "☀️",
+                             bg=HDR, fg="white", font=("微软雅黑", 13), cursor="hand2")
+        theme_btn.pack(side="right", padx=(0, 18))
+        theme_btn.bind("<Button-1>", lambda e: self._toggle_theme())
+        self._tip(theme_btn, "切换 深色/浅色 模式")
+        tk.Label(header, text="支持 B站 · YouTube · 抖音 · 小红书",
                  font=("微软雅黑", 8), bg=HDR, fg="#A5B4FC"
-                 ).pack(side="right", padx=20)
+                 ).pack(side="right", padx=8)
 
         # ── 主体容器 ──────────────────────────────────────────
         outer = tk.Frame(self.root, bg=BG, padx=14, pady=10)
@@ -265,7 +306,8 @@ class VideoDownloader:
         url_row = row(c1)
         self.url_var = tk.StringVar()
         self.url_entry = tk.Entry(url_row, textvariable=self.url_var,
-                                   font=("Arial", 10), relief="solid", bd=1, bg="white")
+                                   font=("Arial", 10), relief="solid", bd=1,
+                                   bg=FIELD, fg=TXT, insertbackground=TXT)
         self.url_entry.pack(side="left", fill="x", expand=True, ipady=5)
         self.url_entry.bind("<Return>", lambda e: self.start_download())
 
@@ -314,13 +356,47 @@ class VideoDownloader:
         self.path_label.pack(side="left")
         self.path_label.bind("<Button-1>", self.choose_path)
         tk.Label(p_row, text="  点击修改", bg=CARD,
-                 font=("微软雅黑", 8), fg="#CBD5E1").pack(side="left")
+                 font=("微软雅黑", 8), fg=HINT).pack(side="left")
 
-        # ── 卡片②：账号配置 ───────────────────────────────────
+        # 主页批量入口
+        batch_row = row(c1)
+        batch_btn = tk.Button(batch_row, text="📚 UP主主页 → 批量提取全部视频文案",
+                              command=self.open_batch_window, bg=EME, fg="white",
+                              font=("微软雅黑", 9), relief="flat", cursor="hand2",
+                              pady=4, activebackground=EME_H, activeforeground="white")
+        batch_btn.pack(side="left")
+        self._tip(batch_btn, "粘贴 UP主主页(如 space.bilibili.com/UID) → 一键列出全部视频 → 勾选 → 批量出文案。\n输出汇总到文案框 + 每条存txt到文件夹(自动打开) + 失败清单。\nB站可用；需 Groq Key。")
+
+        # ── 卡片②：账号配置（可折叠）───────────────────────────
         c2 = card(outer)
-        sec_title(c2, "🔑 账号 & 密钥", NEU)
+        c2_hdr = tk.Frame(c2, bg=CARD)
+        c2_hdr.pack(fill="x")
+        tk.Frame(c2_hdr, bg=NEU, width=4, height=17).pack(side="left", padx=(0, 8))
+        self._c2_arrow = tk.Label(c2_hdr, text="▼", bg=CARD, fg=TXT2,
+                                  font=("微软雅黑", 9), cursor="hand2")
+        self._c2_arrow.pack(side="left")
+        c2_title = tk.Label(c2_hdr, text=" 🔑 账号 & 密钥", bg=CARD,
+                            font=("微软雅黑", 10, "bold"), fg=TXT, cursor="hand2")
+        c2_title.pack(side="left")
+        tk.Label(c2_hdr, text="  （点这里收起/展开）", bg=CARD,
+                 font=("微软雅黑", 8), fg=HINT, cursor="hand2").pack(side="left")
 
-        ck1 = row(c2)
+        c2_body = tk.Frame(c2, bg=CARD)
+
+        def _toggle_accounts(_e=None):
+            if c2_body.winfo_ismapped():
+                c2_body.pack_forget()
+                self._c2_arrow.config(text="▶")
+                self.accounts_collapsed = True
+            else:
+                c2_body.pack(fill="x", pady=(10, 0))
+                self._c2_arrow.config(text="▼")
+                self.accounts_collapsed = False
+            self._save_config()
+        for _w in (c2_hdr, self._c2_arrow, c2_title):
+            _w.bind("<Button-1>", _toggle_accounts)
+
+        ck1 = row(c2_body)
         tk.Label(ck1, text="B站 Cookies", bg=CARD, font=("微软雅黑", 9),
                  fg=TXT2, width=13, anchor="w").pack(side="left")
         self.bili_ck_label = tk.Label(ck1, text=self._ck_display(self.bili_cookies),
@@ -329,7 +405,7 @@ class VideoDownloader:
         self.bili_ck_label.bind("<Button-1>", lambda e: self.choose_cookies("bili"))
         self._tip(self.bili_ck_label, "点击选择 B站 cookies.txt 文件。\n下载/提取需要登录或会员的 B站 视频时需要它。")
 
-        ck3 = row(c2)
+        ck3 = row(c2_body)
         tk.Label(ck3, text="小红书 Cookies", bg=CARD, font=("微软雅黑", 9),
                  fg=TXT2, width=13, anchor="w").pack(side="left")
         self.xhs_ck_label = tk.Label(ck3, text=self._ck_display(self.xhs_cookies),
@@ -338,27 +414,68 @@ class VideoDownloader:
         self.xhs_ck_label.bind("<Button-1>", lambda e: self.choose_cookies("xhs"))
         self._tip(self.xhs_ck_label, "点击选择小红书 cookies.txt 文件。\n提取小红书内容时需要它。")
         tk.Label(ck3, text="  点击选择", bg=CARD,
-                 font=("微软雅黑", 8), fg="#CBD5E1").pack(side="left")
+                 font=("微软雅黑", 8), fg=HINT).pack(side="left")
 
-        ck2 = row(c2)
+        ck2 = row(c2_body)
         tk.Label(ck2, text="抖音", bg=CARD, font=("微软雅黑", 9),
                  fg=TXT2, width=13, anchor="w").pack(side="left")
         tk.Label(ck2, text="无需配置 · 公开视频自动提取字幕，失败时跳转浏览器解析",
                  bg=CARD, font=("微软雅黑", 9), fg=TXT2).pack(side="left")
 
-        gk = tk.Frame(c2, bg=CARD)
+        gk = tk.Frame(c2_body, bg=CARD)
         gk.pack(fill="x")
         tk.Label(gk, text="Groq API Key", bg=CARD, font=("微软雅黑", 9),
                  fg=TXT2, width=13, anchor="w").pack(side="left")
         self.groq_key_var = tk.StringVar(value=self.groq_api_key)
         groq_entry = tk.Entry(gk, textvariable=self.groq_key_var,
                               font=("微软雅黑", 9), show="*",
-                              relief="solid", bd=1, bg="white", width=36)
+                              relief="solid", bd=1, bg=FIELD, fg=TXT,
+                              insertbackground=TXT, width=36)
         groq_entry.pack(side="left")
         groq_entry.bind("<FocusOut>", self._save_groq_key)
         groq_entry.bind("<Return>",   self._save_groq_key)
         tk.Label(gk, text="  ⚡ 填入后极速识别",
                  bg=CARD, font=("微软雅黑", 8), fg=EME).pack(side="left")
+
+        # Groq 今日额度条（在 Key 下面，随账号卡片一起折叠）
+        ttk.Style().configure("quota.Horizontal.TProgressbar",
+                              troughcolor="#E5E7EB", background=EME)
+        q_wrap = tk.Frame(c2_body, bg=CARD)
+        q_wrap.pack(fill="x", pady=(6, 0))
+        tk.Label(q_wrap, text="Groq额度", bg=CARD, font=("微软雅黑", 9),
+                 fg=TXT2, width=13, anchor="w").pack(side="left")
+        self.quota_bar = ttk.Progressbar(q_wrap, maximum=100, length=140,
+                                         style="quota.Horizontal.TProgressbar")
+        self.quota_bar.pack(side="left")
+        self.quota_lbl = tk.Label(q_wrap, text="（用一次后显示）", bg=CARD,
+                                  font=("微软雅黑", 8), fg=TXT2)
+        self.quota_lbl.pack(side="left", padx=(6, 0))
+        self._tip(self.quota_bar, "Groq 今日剩余请求次数 / 上限（免费版约 2000次/天）。\n撞限额会临时报错，按时重置，不是永久停。")
+
+        # 实时字幕识别引擎切换（本地 GPU ⇄ Groq 云端）
+        eng = tk.Frame(c2_body, bg=CARD)
+        eng.pack(fill="x", pady=(8, 0))
+        tk.Label(eng, text="字幕引擎", bg=CARD, font=("微软雅黑", 9),
+                 fg=TXT2, width=13, anchor="w").pack(side="left")
+        self.engine_btn = tk.Button(eng, font=("微软雅黑", 9), relief="flat",
+                                    fg="white", cursor="hand2", padx=12, pady=3,
+                                    command=self._toggle_live_engine)
+        self.engine_btn.pack(side="left")
+        self._engine_hint = tk.Label(eng, text="", bg=CARD,
+                                     font=("微软雅黑", 8), fg=TXT2)
+        self._engine_hint.pack(side="left", padx=(8, 0))
+        self._refresh_engine_btn()
+        self._tip(self.engine_btn,
+                  "统一控制【本地提取】和【实时字幕】两处的识别引擎（点一下切换）：\n"
+                  "🖥️ 本地GPU = 用你的显卡跑 whisper(large-v3)，零网络延迟、免费、可离线、无文件大小限制（需独显）。\n"
+                  "☁️ Groq云端 = 用 Groq API 识别，无显卡也能用，但走网络略慢、吃额度、大文件要分段。\n"
+                  "本地提取：点识别即按此引擎；实时字幕：切换后下次开启生效。")
+
+        # 按上次状态决定初始展开/收起
+        if self.accounts_collapsed:
+            self._c2_arrow.config(text="▶")
+        else:
+            c2_body.pack(fill="x", pady=(10, 0))
 
         # ── 卡片③：本地提取 ───────────────────────────────────
         c3 = card(outer)
@@ -367,16 +484,12 @@ class VideoDownloader:
         self.drop_zone = tk.Label(
             c3,
             text="📂 拖入文件，或点击此处浏览（可多选，拖入追加）",
-            bg="#F8F9FF", fg=TXT2,
+            bg=FIELD, fg=TXT2,
             font=("微软雅黑", 9), relief="solid", bd=1,
             cursor="hand2", padx=8, pady=6,
         )
         self.drop_zone.pack(fill="x", pady=(0, 3))
         self.drop_zone.bind("<Button-1>", lambda e: self._browse_local_file())
-
-        tk.Label(c3,
-                 text="视频/音频 → 提取语音文案    图片/截图 → OCR 识别文字（自动附在文案最后）",
-                 bg=CARD, fg=TXT2, font=("微软雅黑", 8)).pack(anchor="w", pady=(0, 6))
 
         list_outer = tk.Frame(c3, bg=CARD)
         list_outer.pack(fill="x", pady=(0, 6))
@@ -386,9 +499,9 @@ class VideoDownloader:
 
         self.file_listbox = tk.Listbox(
             lb_wrap, height=4, font=("微软雅黑", 9),
-            relief="solid", bd=1, bg="white", fg=TXT,
+            relief="solid", bd=1, bg=FIELD, fg=TXT,
             selectmode="single", activestyle="dotbox",
-            selectbackground="#EDE9FE", selectforeground=TXT,
+            selectbackground=SEL, selectforeground=TXT,
         )
         self.file_listbox.pack(side="left", fill="both", expand=True)
 
@@ -429,8 +542,6 @@ class VideoDownloader:
         # ── 卡片④：捕获系统声音 / 画面 ─────────────────────────
         c_cap = card(outer)
         sec_title(c_cap, "🎧 捕获系统声音 / 画面", RED)
-        tk.Label(c_cap, text="会员/充电视频在线提取拿不全？播放视频后用这三种方式捕获 ▼",
-                 bg=CARD, fg=TXT2, font=("微软雅黑", 8)).pack(anchor="w", pady=(0, 8))
 
         capg = tk.Frame(c_cap, bg=CARD)
         capg.pack(fill="x")
@@ -446,15 +557,15 @@ class VideoDownloader:
             return btn
 
         self.record_btn = cap_col(
-            0, "🔴 录音", "#DC2626", "#B91C1C", self._toggle_record,
+            0, "🎙️ 录音", "#0EA5E9", "#0284C7", self._toggle_record,
             "录声音 → 自动识别",
             "录电脑内部声音（不走麦克风，音质干净）。\n用法：点开始 → 播放视频 → 点停止 → 自动识别成文案。\n录音文件存到下方「保存到」文件夹，完成后自动打开该文件夹。\n适合：会员/充电视频拿文字。")
         self.live_btn = cap_col(
-            1, "🎬 实时字幕", "#0EA5E9", "#0284C7", self._toggle_live,
+            1, "🎬 实时字幕", "#7C3AED", "#6D28D9", self._toggle_live,
             "实时悬浮字幕",
-            "边播边出字幕，弹独立悬浮框：全屏可见、可拖动、拖边/拖角可调大小、⚙ 可调字号/字体/颜色/边框/透明度。\n停止后完整文稿在下方文案框，可复制/清洗/总结/存。\n多国语音自动识别；可在 config 改 live_chunk_sec 调快慢。需 Groq Key。")
+            "边播边出字幕，弹独立悬浮框：全屏可见、可拖动、拖边/拖角可调大小、⚙ 可调字号/字体/颜色/边框/透明度。\n低延迟引擎：智能断句(不切词)+本地 GPU 识别(RTX 显卡·零网络延迟·约0.1秒/句)，无显卡自动用 Groq 云端。\n停止后完整文稿在下方文案框，可复制/清洗/总结/存。多国语音自动识别。")
         self.screen_btn = cap_col(
-            2, "🎥 录屏", "#9333EA", "#7E22CE", self._toggle_screen_record,
+            2, "🎥 录屏", "#DC2626", "#B91C1C", self._toggle_screen_record,
             "录完整 mp4",
             "录整个屏幕画面 + 系统声音，存成完整 mp4。\n用法：点开始 → 播放 → 停止 → 自动合并保存到下方「保存到」文件夹（完成自动打开），并加入上方列表可识别。\n画质在下方「录屏画质」选；有 N卡自动用显卡编码(NVENC)省CPU。\n适合：完整存档会员视频。")
 
@@ -471,7 +582,7 @@ class VideoDownloader:
             self._save_config()
         q_box.bind("<<ComboboxSelected>>", _on_q)
         tk.Label(q_row, text="  帧率越高越流畅，越吃资源/文件越大", bg=CARD,
-                 font=("微软雅黑", 8), fg="#CBD5E1").pack(side="left")
+                 font=("微软雅黑", 8), fg=HINT).pack(side="left")
         self._tip(q_box, "录屏帧率/清晰度。\n有 N卡时高档位自动用显卡编码(NVENC)，几乎不占CPU。\n流畅=省资源；超清=最丝滑但最吃资源。")
 
         rd_row = tk.Frame(c_cap, bg=CARD)
@@ -483,7 +594,7 @@ class VideoDownloader:
         self.record_dir_label.pack(side="left")
         self.record_dir_label.bind("<Button-1>", self._choose_record_dir)
         tk.Label(rd_row, text="  点击修改 · 完成后自动打开此文件夹", bg=CARD,
-                 font=("微软雅黑", 8), fg="#CBD5E1").pack(side="left")
+                 font=("微软雅黑", 8), fg=HINT).pack(side="left")
 
         # ── 进度条 + 状态 ──────────────────────────────────────
         prog_wrap = tk.Frame(outer, bg=BG)
@@ -534,7 +645,8 @@ class VideoDownloader:
 
         self.text_area = scrolledtext.ScrolledText(
             c4, font=("微软雅黑", 9), relief="solid", bd=1,
-            bg="white", fg=TXT, wrap="word", height=8, state="disabled")
+            bg=FIELD, fg=TXT, insertbackground=TXT, wrap="word",
+            height=14, state="disabled")
         self.text_area.pack(fill="both", expand=True)
 
     def _on_type_change(self):
@@ -635,9 +747,15 @@ class VideoDownloader:
             self._start_live()
 
     def _start_live(self):
-        if not self.groq_api_key:
-            messagebox.showwarning("需要 Groq Key", "实时字幕需要 Groq API Key（实时识别要够快）")
+        # 决定引擎：本地 GPU 可用且未被强制云端 → 走本地（零网络延迟）
+        local_ok = (self.live_engine != "groq") and self._local_engine_possible()
+        if not local_ok and not self.groq_api_key:
+            messagebox.showwarning("需要 Groq Key 或本地 GPU",
+                                   "实时字幕需要 Groq API Key（云端识别），"
+                                   "或安装本地 whisper + 独显（零延迟）。")
             return
+        self._live_use_local = local_ok
+        self._live_lang = None          # 每次开字幕重新锁定语言
         try:
             import soundcard, numpy  # noqa
         except ImportError:
@@ -651,19 +769,190 @@ class VideoDownloader:
                 return
         import queue
         self._live_q = queue.Queue()
+        self._live_results = {}        # seq -> 转写文本，用于有序输出
+        self._live_seq = 0             # 下一个录音片段的序号
+        self._live_next_emit = 0       # 下一个该显示的序号
+        self._live_lock = threading.Lock()
         self.live_on = True
         self.live_btn.config(text="⏹ 停止字幕", bg="#16A34A", activebackground="#15803D")
         self._set_text("")
         self._overlay_lines = []
         self._create_caption_overlay()
-        self.set_status("🎬 实时字幕中…（悬浮框已弹出，可拖动；全屏看视频也能看到）")
+        if self._live_use_local:
+            self.set_status("🎬 实时字幕启动中…（本地 GPU 引擎加载模型，约几秒）")
+        else:
+            self.set_status("🎬 实时字幕中…（Groq 云端识别；悬浮框可拖动）")
+        threading.Thread(target=self._live_warmup, daemon=True).start()   # 预热引擎
         threading.Thread(target=self._live_recorder, daemon=True).start()
-        threading.Thread(target=self._live_transcriber, daemon=True).start()
+        for _ in range(3):             # 3 个转写线程（本地用锁串行、云端并行）
+            threading.Thread(target=self._live_transcriber, daemon=True).start()
+
+    def _refresh_engine_btn(self):
+        """根据当前引擎刷新切换按钮的文字/颜色。"""
+        b = getattr(self, "engine_btn", None)
+        if b is None:
+            return
+        if self.live_engine == "groq":
+            b.config(text="☁️ Groq 云端", bg="#3B82F6", activebackground="#2563EB")
+            hint = "无显卡也可用·走网络·吃额度"
+        else:
+            b.config(text="🖥️ 本地 GPU", bg="#7C3AED", activebackground="#6D28D9")
+            hint = "用显卡·零延迟·免费离线"
+        h = getattr(self, "_engine_hint", None)
+        if h is not None:
+            h.config(text=hint)
+
+    def _toggle_live_engine(self):
+        """在 本地GPU(auto) ⇄ Groq云端 之间切换，下次开字幕生效。"""
+        self.live_engine = "groq" if self.live_engine != "groq" else "auto"
+        self._save_config()
+        self._refresh_engine_btn()
+        if self.live_on:
+            self.set_status("ℹ️ 字幕引擎已切换，停止后重新开启实时字幕即可生效")
+
+    def _local_engine_possible(self):
+        """快速判断本地 whisper + CUDA 是否可用（不加载模型）。"""
+        try:
+            import importlib.util
+            if importlib.util.find_spec("faster_whisper") is None:
+                return False
+            import ctranslate2
+            return ctranslate2.get_cuda_device_count() > 0
+        except Exception:
+            return False
+
+    def _live_warmup(self):
+        """预热引擎：本地→加载模型并跑一遍空音频；云端→建好 TLS 连接。"""
+        try:
+            if self._live_use_local:
+                m = self._get_local_whisper()
+                if m is not None:
+                    import numpy as np
+                    list(m.transcribe(np.zeros(16000, "float32"),
+                                      language="en", beam_size=1)[0])
+                    self.root.after(0, lambda: self.set_status(
+                        f"🎬 实时字幕中…（本地 {self._whisper_device} 识别·"
+                        f"{self.live_model}·零网络延迟）"))
+                    return
+                self._live_use_local = False    # 本地加载失败→回退云端
+            import io, wave
+            buf = io.BytesIO()
+            w = wave.open(buf, "wb"); w.setnchannels(1); w.setsampwidth(2)
+            w.setframerate(16000); w.writeframes(b"\x00" * 16000); w.close()
+            self._groq_transcribe_bytes(buf.getvalue())
+        except Exception:
+            pass
+
+    # ── 本地 whisper（GPU/CPU）引擎 ──
+    def _ensure_cuda_dlls(self):
+        """把 pip 装的 CUDA 运行库用全路径预加载，解决 CTranslate2 按名找不到 DLL。"""
+        if self._cuda_dll_done:
+            return
+        self._cuda_dll_done = True
+        try:
+            import os, ctypes, importlib.util
+            spec = importlib.util.find_spec("nvidia")
+            if spec is None or not spec.submodule_search_locations:
+                return
+            dirs = []
+            for root in spec.submodule_search_locations:
+                for sub in ("cublas/bin", "cudnn/bin", "cuda_runtime/bin"):
+                    p = os.path.join(root, *sub.split("/"))
+                    if os.path.isdir(p):
+                        dirs.append(p); os.add_dll_directory(p)
+            for name in ("cudart64_12.dll", "cublasLt64_12.dll",
+                         "cublas64_12.dll", "cudnn64_9.dll"):
+                for d in dirs:
+                    c = os.path.join(d, name)
+                    if os.path.exists(c):
+                        try:
+                            ctypes.WinDLL(c)
+                        except Exception:
+                            pass
+                        break
+        except Exception:
+            pass
+
+    def _get_local_whisper(self):
+        """懒加载本地 whisper 模型（线程安全），优先 GPU、失败退 CPU。"""
+        if self._whisper_model is not None:
+            return self._whisper_model
+        if self._whisper_failed:
+            return None
+        with self._whisper_lock:
+            if self._whisper_model is not None:
+                return self._whisper_model
+            if self._whisper_failed:
+                return None
+            try:
+                self._ensure_cuda_dlls()
+                from faster_whisper import WhisperModel
+                name = self.live_model or "small"
+                try:
+                    m = WhisperModel(name, device="cuda", compute_type="int8_float16")
+                    self._whisper_device = "GPU"
+                except Exception:
+                    m = WhisperModel(name, device="cpu", compute_type="int8")
+                    self._whisper_device = "CPU"
+                self._whisper_model = m
+                return m
+            except Exception:
+                self._whisper_failed = True
+                return None
+
+    def _local_transcribe(self, mono):
+        """本地转写一段 float32 音频，返回文本；不可用返回 None（触发回退）。"""
+        m = self._get_local_whisper()
+        if m is None:
+            return None
+        # 语言：手动指定优先；auto 模式用首段锁定的语言，避免短片段反复误判
+        if self.live_language and self.live_language != "auto":
+            lang = self.live_language
+        else:
+            lang = self._live_lang
+        # 中文加提示词：偏简体中文 + 带标点，明显提准
+        prompt = "以下是普通话的句子，请用简体中文。" if lang == "zh" else None
+        with self._whisper_lock:
+            segs, info = m.transcribe(
+                mono, language=lang, beam_size=max(1, int(self.live_beam)),
+                vad_filter=False, condition_on_previous_text=False,
+                initial_prompt=prompt)
+            text = "".join(s.text for s in segs).strip()
+            # auto 模式：首次检测到高置信语言就锁定，后续片段复用
+            if (self.live_language == "auto" and self._live_lang is None
+                    and getattr(info, "language_probability", 0) >= 0.6):
+                self._live_lang = info.language
+            return text
+
+    def _local_transcribe_file(self, audio_path, on_progress=None):
+        """本地 GPU/CPU 转写整个音频文件，返回 (text, segs)；不可用返回 None。
+        与实时字幕共用同一模型；支持中断(self._cancel)与进度回调。"""
+        m = self._get_local_whisper()
+        if m is None:
+            return None
+        lang = self.live_language if (self.live_language and self.live_language != "auto") else None
+        prompt = "以下是普通话的句子，请用简体中文。" if lang == "zh" else None
+        with self._whisper_lock:
+            segs_gen, info = m.transcribe(
+                audio_path, language=lang, beam_size=max(1, int(self.live_beam)),
+                vad_filter=True, condition_on_previous_text=True,
+                initial_prompt=prompt)
+            dur = getattr(info, "duration", 0) or 0
+            seglist, parts = [], []
+            for s in segs_gen:
+                if self._cancel:                       # 支持「停止识别」中断
+                    break
+                seglist.append((s.start, s.end, s.text.strip()))
+                parts.append(s.text)
+                if on_progress and dur:
+                    on_progress(min(1.0, s.end / dur))
+            text = "".join(parts).strip()
+        return text, seglist
 
     def _stop_live(self):
         self.live_on = False
         self._destroy_caption_overlay()
-        self.live_btn.config(text="🎬 实时字幕", bg="#0EA5E9", activebackground="#0284C7")
+        self.live_btn.config(text="🎬 实时字幕", bg="#7C3AED", activebackground="#6D28D9")
         self.set_status("✅ 实时字幕已停止，文稿在下方（可复制 / 清洗 / 总结 / 存Obsidian）")
 
     # ── 实时字幕悬浮框（置顶，全屏可见，可拖动，样式可调）──
@@ -874,52 +1163,112 @@ class VideoDownloader:
                   relief="flat", padx=12, pady=5).pack(pady=14)
 
     def _live_recorder(self):
-        import soundcard as sc
+        """VAD 断句录音：在自然停顿处切，不切词；静音不发 API。"""
+        import soundcard as sc, numpy as np
+        from collections import deque
+        SR = 16000
+        FRAME = int(SR * 0.15)     # 0.15 秒采集粒度，反应更快
+        SIL_THRESH = 0.012         # 静音判定阈值
+        SIL_HANG   = 0.3           # 说话后连续静音 0.3 秒 → 断句（越小越跟手）
+        MIN_SEG    = 0.5           # 最短片段（秒），过滤杂音/太短识别不准
+        MAX_SEG    = 6.0           # 最长片段（秒），连续说话也强制断句保证不滞后
+        PREROLL    = 2             # 词头预录帧数(~0.3s)，避免开口第一个音被切掉
         try:
             spk = sc.default_speaker()
             mic = sc.get_microphone(id=str(spk.name), include_loopback=True)
-            chunk = int(16000 * max(1, self._live_chunk))   # 可调块大小，越小越跟手
-            with mic.recorder(samplerate=16000, channels=1) as rec:
+            with mic.recorder(samplerate=SR, channels=1) as rec:
+                seg, seg_dur, sil_run = [], 0.0, 0.0
+                pre = deque(maxlen=PREROLL)        # 最近的静音帧，作词头预录
                 while self.live_on:
-                    data = rec.record(numframes=chunk)
-                    self._live_q.put(data.copy())
+                    mono = rec.record(numframes=FRAME)[:, 0]
+                    level = float(np.abs(mono).max())
+                    if level >= SIL_THRESH:
+                        if not seg and pre:          # 开口：把预录的词头补在前面
+                            seg.extend(pre); seg_dur += len(pre) * FRAME / SR; pre.clear()
+                        seg.append(mono.copy()); seg_dur += FRAME / SR; sil_run = 0.0
+                    elif seg:                       # 已在说话，带上静音帧让词尾更完整
+                        seg.append(mono.copy()); seg_dur += FRAME / SR; sil_run += FRAME / SR
+                    else:                           # 静音中：滚动留作下次词头
+                        pre.append(mono.copy())
+                    flush = seg and ((sil_run >= SIL_HANG and seg_dur >= MIN_SEG)
+                                     or seg_dur >= MAX_SEG)
+                    if flush:
+                        self._enqueue_live_segment(np.concatenate(seg), SR)
+                        seg, seg_dur, sil_run = [], 0.0, 0.0
+                if seg and seg_dur >= MIN_SEG:      # 停止时把剩余片段也发出去
+                    self._enqueue_live_segment(np.concatenate(seg), SR)
         except Exception as e:
             self.live_on = False
             self.set_status(f"❌ 实时录音失败：{e}")
             self.root.after(0, lambda: self.live_btn.config(
-                text="🎬 实时字幕", bg="#0EA5E9", activebackground="#0284C7"))
+                text="🎬 实时字幕", bg="#7C3AED", activebackground="#6D28D9"))
+
+    def _enqueue_live_segment(self, mono, sr):
+        """把一段语音(float32 数组)分配序号后入队，本地引擎直接吃数组、免编码。"""
+        import numpy as np
+        with self._live_lock:
+            seq = self._live_seq
+            self._live_seq += 1
+        self._live_q.put((seq, np.ascontiguousarray(mono, dtype="float32"), sr))
+
+    def _encode_wav(self, mono, sr):
+        """float32 数组 → WAV 字节（仅云端引擎需要）。"""
+        import numpy as np, io, wave
+        ints = (np.clip(mono, -1, 1) * 32767).astype("<i2")
+        buf = io.BytesIO()
+        w = wave.open(buf, "wb")
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr)
+        w.writeframes(ints.tobytes()); w.close()
+        return buf.getvalue()
 
     def _live_transcriber(self):
-        import numpy as np, io, wave
+        """转写 + 按序号有序输出。本地引擎走 GPU，失败自动回退云端。"""
         while self.live_on or (self._live_q and not self._live_q.empty()):
             try:
-                data = self._live_q.get(timeout=0.5)
+                seq, mono, sr = self._live_q.get(timeout=0.4)
             except Exception:
                 continue
-            if float(np.abs(data).max()) < 0.01:
-                continue   # 静音块跳过，省 API
-            ints = (np.clip(data[:, 0], -1, 1) * 32767).astype("<i2")
-            buf = io.BytesIO()
-            w = wave.open(buf, "wb")
-            w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
-            w.writeframes(ints.tobytes()); w.close()
+            text = ""
             try:
-                text = self._groq_transcribe_bytes(buf.getvalue())
+                if self._live_use_local:
+                    text = self._local_transcribe(mono)
+                    if text is None:               # 本地不可用→改走云端
+                        self._live_use_local = False
+                        text = ""
+                if not self._live_use_local:
+                    text = self._groq_transcribe_bytes(self._encode_wav(mono, sr))
             except Exception:
                 text = ""
-            if text:
-                self._append_text_line(text)
+            with self._live_lock:
+                self._live_results[seq] = text or ""
+                while self._live_next_emit in self._live_results:
+                    t = self._live_results.pop(self._live_next_emit)
+                    self._live_next_emit += 1
+                    if t:
+                        self._append_text_line(t)
+
+    def _get_groq_session(self):
+        """持久 HTTP 连接（keep-alive）：复用 TLS，避免每句都重新握手，大幅降延迟。"""
+        s = getattr(self, "_groq_session", None)
+        if s is None:
+            import requests
+            from requests.adapters import HTTPAdapter
+            s = requests.Session()
+            ad = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=0)
+            s.mount("https://", ad)
+            self._groq_session = s
+        return s
 
     def _groq_transcribe_bytes(self, wav_bytes):
         """把一段 WAV 字节发给 Groq 实时转写，自动检测语言，返回纯文本"""
-        import requests
-        resp = requests.post(
+        resp = self._get_groq_session().post(
             "https://api.groq.com/openai/v1/audio/transcriptions",
             headers={"Authorization": f"Bearer {self.groq_api_key}"},
             files={"file": ("chunk.wav", wav_bytes, "audio/wav")},
             data={"model": "whisper-large-v3-turbo", "response_format": "text"},
             timeout=30,
         )
+        self._update_groq_quota(resp.headers)
         if resp.status_code == 200:
             return resp.text.strip()
         return ""
@@ -1027,7 +1376,7 @@ class VideoDownloader:
 
     def _stop_screen_record(self):
         self.screen_recording = False     # 停止音频线程
-        self.screen_btn.config(text="🎥 录屏", bg="#9333EA", activebackground="#7E22CE",
+        self.screen_btn.config(text="🎥 录屏", bg="#DC2626", activebackground="#B91C1C",
                                state="disabled")
         self.set_status("⏳ 正在合并画面与声音…")
         threading.Thread(target=self._finalize_screen_record, daemon=True).start()
@@ -1115,7 +1464,7 @@ class VideoDownloader:
 
     def _stop_record(self):
         self.recording = False
-        self.record_btn.config(text="🔴 录音", bg="#DC2626", activebackground="#B91C1C")
+        self.record_btn.config(text="🎙️ 录音", bg="#0EA5E9", activebackground="#0284C7")
         self.set_status("⏳ 正在保存录音…")
 
     def _record_loop(self, path):
@@ -1153,7 +1502,7 @@ class VideoDownloader:
             self.recording = False
             self.set_status(f"❌ 录音失败：{e}")
             self.root.after(0, lambda: self.record_btn.config(
-                text="🔴 录音", bg="#DC2626", activebackground="#B91C1C"))
+                text="🎙️ 录音", bg="#0EA5E9", activebackground="#0284C7"))
             self.root.after(0, lambda: messagebox.showerror(
                 "录音失败", f"{e}\n\n提示：确保系统有默认播放设备（扬声器/耳机）"))
 
@@ -1168,12 +1517,19 @@ class VideoDownloader:
             messagebox.showerror("错误", f"文件不存在：{missing[0]}")
             return
         self.extracting = True
-        self.local_btn.config(state="disabled", text="识别文案中…")
+        self._cancel = False
+        # 识别按钮变「停止」，随时可中断
+        self.local_btn.config(text="⏹ 停止识别", bg="#EF4444",
+                              activebackground="#DC2626", command=self._cancel_recognition)
         self.extract_btn.config(state="disabled")
         self.srt_btn.config(state="disabled", bg="#CBD5E1")
         n = len(self.local_file_paths)
         self.set_status(f"⏳ 准备识别 {n} 个文件…")
         threading.Thread(target=self._do_transcribe_all, daemon=True).start()
+
+    def _cancel_recognition(self):
+        self._cancel = True
+        self.set_status("⏳ 正在停止…（完成当前文件后停止）")
 
     # ── 进度条控制 ──────────────────────────────────────
     def set_progress(self, pct):
@@ -1219,6 +1575,8 @@ class VideoDownloader:
         try:
             self.set_progress(0)
             for i, file_path in enumerate(files, 1):
+                if self._cancel:                    # 用户中断
+                    break
                 basename = os.path.basename(file_path)
                 base = (i - 1) / total * 100.0      # 本文件进度起点
                 span = 100.0 / total                # 本文件占总进度的份额
@@ -1263,39 +1621,54 @@ class VideoDownloader:
                             continue
 
                     file_mb = os.path.getsize(audio_path) / 1024 / 1024
+                    # 按「字幕引擎」决定：本地 GPU 优先 / 强制 Groq 云端
+                    use_local = (self.live_engine != "groq") and self._local_engine_possible()
 
-                    if self.groq_api_key and file_mb <= 24:
-                        self.set_status(f"⏳ [{i}/{total}] Groq 识别：{basename}")
+                    if use_local:
+                        self.set_status(f"⏳ [{i}/{total}] 本地 GPU 识别（{self.live_model}）：{basename}")
                         self.pulse_start()
-                        text, segs = self._transcribe_with_groq(audio_path)
+                        r = self._local_transcribe_file(
+                            audio_path,
+                            on_progress=lambda p, b=base, s=span: self.set_progress(b + s * p))
                         self.pulse_stop()
-                    elif self.groq_api_key and file_mb > 24:
-                        self.set_status(f"⏳ [{i}/{total}] {basename} 较大（{file_mb:.0f}MB），分段用 Groq 识别…")
-                        text, segs = self._transcribe_with_groq_chunked(
-                            audio_path, i, total, basename, tmp_dir, base=base, span=span)
-                    else:
-                        if whisper_model is None:
-                            self.set_status("⏳ 加载本地识别模型（首次约1-2分钟）…")
+                        if r is not None:
+                            text, segs = r
+                        else:
+                            use_local = False           # 本地不可用→回退云端/CPU
+
+                    if not use_local:
+                        if self.groq_api_key and file_mb <= 24:
+                            self.set_status(f"⏳ [{i}/{total}] Groq 识别：{basename}")
                             self.pulse_start()
-                            try:
-                                from faster_whisper import WhisperModel
-                            except ImportError:
-                                subprocess.check_call(
-                                    [sys.executable, "-m", "pip", "install", "-q", "faster-whisper"],
-                                    creationflags=subprocess.CREATE_NO_WINDOW)
-                                from faster_whisper import WhisperModel
-                            whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
+                            text, segs = self._transcribe_with_groq(audio_path)
                             self.pulse_stop()
-                        self.set_status(f"⏳ [{i}/{total}] 本地识别：{basename}")
-                        dur = self._audio_duration(audio_path) or 0
-                        segs_gen, _ = whisper_model.transcribe(audio_path, beam_size=5, language=None)
-                        segs_list = []
-                        for s in segs_gen:               # 边识别边按音频时长更新进度
-                            segs_list.append(s)
-                            if dur > 0:
-                                self.set_progress(base + span * min(1.0, s.end / dur))
-                        text = "".join(s.text for s in segs_list).strip()
-                        segs = [(s.start, s.end, s.text.strip()) for s in segs_list]
+                        elif self.groq_api_key and file_mb > 24:
+                            self.set_status(f"⏳ [{i}/{total}] {basename} 较大（{file_mb:.0f}MB），分段用 Groq 识别…")
+                            text, segs = self._transcribe_with_groq_chunked(
+                                audio_path, i, total, basename, tmp_dir, base=base, span=span)
+                        else:
+                            if whisper_model is None:
+                                self.set_status("⏳ 加载本地识别模型（首次约1-2分钟）…")
+                                self.pulse_start()
+                                try:
+                                    from faster_whisper import WhisperModel
+                                except ImportError:
+                                    subprocess.check_call(
+                                        [sys.executable, "-m", "pip", "install", "-q", "faster-whisper"],
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+                                    from faster_whisper import WhisperModel
+                                whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
+                                self.pulse_stop()
+                            self.set_status(f"⏳ [{i}/{total}] 本地识别：{basename}")
+                            dur = self._audio_duration(audio_path) or 0
+                            segs_gen, _ = whisper_model.transcribe(audio_path, beam_size=5, language=None)
+                            segs_list = []
+                            for s in segs_gen:           # 边识别边按音频时长更新进度
+                                segs_list.append(s)
+                                if dur > 0:
+                                    self.set_progress(base + span * min(1.0, s.end / dur))
+                            text = "".join(s.text for s in segs_list).strip()
+                            segs = [(s.start, s.end, s.text.strip()) for s in segs_list]
 
                     self._last_segments.append({"file": basename, "path": file_path, "segments": segs})
                     audio_results.append(f"▶ {basename}\n{text or '（未识别到语音）'}")
@@ -1315,7 +1688,11 @@ class VideoDownloader:
             combined = "\n\n".join(parts)
             self.root.after(0, lambda t=combined: self._set_text(t))
             self.set_progress(100)
-            self.set_status(f"✅ 全部识别完成，共 {total} 个文件")
+            done = len(audio_results) + len(image_results)
+            if self._cancel:
+                self.set_status(f"⏹ 已停止，已完成 {done} 个（共 {total} 个）")
+            else:
+                self.set_status(f"✅ 全部识别完成，共 {total} 个文件")
             self._play_done_sound()
             has_segs = any(e["segments"] for e in self._last_segments)
             if has_segs:
@@ -1331,7 +1708,10 @@ class VideoDownloader:
         finally:
             self.pulse_stop()
             self.extracting = False
-            self.root.after(0, lambda: self.local_btn.config(state="normal", text="🎙️ 识别文案"))
+            self._cancel = False
+            self.root.after(0, lambda: self.local_btn.config(
+                state="normal", text="🎙️ 识别文案", bg="#7C3AED",
+                activebackground="#6D28D9", command=self._start_local_transcribe))
             self.root.after(0, lambda: self.extract_btn.config(state="normal", text="📋 提取文案"))
 
     def _ck_display(self, path):
@@ -1439,6 +1819,7 @@ class VideoDownloader:
             ver = self._run([sys.executable, "-m", "yt_dlp", "--version"])
             version = ver.stdout.strip() if ver.returncode == 0 else "未知"
             self.set_status(f"✅ 准备就绪 · yt-dlp {version}")
+            self._probe_groq_quota()        # 探测一次，显示 Groq 额度
 
         threading.Thread(target=_check, daemon=True).start()
 
@@ -1942,6 +2323,289 @@ class VideoDownloader:
             self.root.after(0, lambda: self.extract_btn.config(
                 state="normal", text="📋 提取文案"))
 
+    # ── 主页批量：提取全部链接 → 批量文案 ──────────────────
+    def _fetch_transcript(self, url, ck, tmp_dir):
+        """提取单个视频文案，返回 (text, ok, reason)。无 UI 副作用、无浏览器兜底。"""
+        try:
+            # 字幕优先
+            subprocess.run(
+                [sys.executable, "-m", "yt_dlp", "--write-auto-subs", "--write-subs",
+                 "--sub-langs", "zh.*,zh-Hans,zh-CN,zh-Hant,en", "--sub-format", "vtt/srt/best",
+                 "--skip-download", "--no-playlist",
+                 "-o", os.path.join(tmp_dir, "%(id)s.%(ext)s"), url] + ck,
+                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            for fn in os.listdir(tmp_dir):
+                if fn.endswith((".vtt", ".srt")):
+                    t = self._parse_subtitle(os.path.join(tmp_dir, fn))
+                    if t:
+                        return (t, True, "字幕")
+            # 下音频
+            subprocess.run(
+                [sys.executable, "-m", "yt_dlp", "-f", "bestaudio/best", "-x",
+                 "--audio-format", "mp3", "--no-playlist",
+                 "-o", os.path.join(tmp_dir, "audio.%(ext)s"), url] + ck,
+                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            afs = [f for f in os.listdir(tmp_dir) if f.startswith("audio.")
+                   and f.split(".")[-1] in ("mp3", "m4a", "opus", "webm", "wav")]
+            if not afs:
+                return ("", False, "音频下载失败(需登录/会员/受限)")
+            if not self.groq_api_key:
+                return ("", False, "未配置 Groq Key(批量需要)")
+            ap = os.path.join(tmp_dir, afs[0])
+            # 检测会员/充电专属"只下到试看片段"
+            adur = self._audio_duration(ap)
+            if adur and adur < 20:
+                try:
+                    rr = subprocess.run(
+                        [sys.executable, "-m", "yt_dlp", "--no-warnings", "--skip-download",
+                         "--no-playlist", "--print", "%(duration)s", url] + ck,
+                        capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                        creationflags=subprocess.CREATE_NO_WINDOW)
+                    full = float((rr.stdout or "0").strip() or 0)
+                except Exception:
+                    full = 0
+                if full > adur + 30:
+                    return ("", False, f"会员/充电专属，只下到{int(adur)}秒试看 → 请用录屏/录音录制")
+            mb = os.path.getsize(ap) / 1024 / 1024
+            if mb > 24:
+                text, _ = self._transcribe_with_groq_chunked(ap, 1, 1, os.path.basename(ap), tmp_dir)
+            else:
+                text, _ = self._transcribe_with_groq(ap)
+            return (text, True, "语音识别") if text else ("", False, "未识别到语音")
+        except Exception as e:
+            return ("", False, str(e)[:50])
+
+    def open_batch_window(self):
+        # 已开过就直接显示（保留之前提取的列表/勾选）
+        if self._batch_win is not None and self._batch_win.winfo_exists():
+            self._batch_win.deiconify()
+            self._batch_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        self._batch_win = win
+        win.title("主页批量提取文案")
+        win.geometry("580x620")
+        win.configure(bg="#F4F6FB")
+        win.protocol("WM_DELETE_WINDOW", win.withdraw)   # 关闭=隐藏，内容保留
+
+        top = tk.Frame(win, bg="#F4F6FB"); top.pack(fill="x", padx=12, pady=10)
+        tk.Label(top, text="UP主主页：", bg="#F4F6FB", font=("微软雅黑", 9)).pack(side="left")
+        url_var = tk.StringVar(value=self.url_var.get().strip())
+        ent = tk.Entry(top, textvariable=url_var, relief="solid", bd=1, font=("Arial", 9))
+        ent.pack(side="left", fill="x", expand=True, ipady=3, padx=(0, 6))
+        ext_btn = tk.Button(top, text="提取全部视频", bg="#3B82F6", fg="white",
+                            relief="flat", cursor="hand2", padx=8)
+        ext_btn.pack(side="left")
+
+        bar = tk.Frame(win, bg="#F4F6FB"); bar.pack(fill="x", padx=12)
+        cnt_lbl = tk.Label(bar, text="（先提取，再勾选）", bg="#F4F6FB", fg="#64748B", font=("微软雅黑", 8))
+        cnt_lbl.pack(side="right")
+        sel_all = tk.Button(bar, text="全选", relief="flat", bg="#C7D2FE", fg="#312E81", cursor="hand2")
+        sel_none = tk.Button(bar, text="全不选", relief="flat", bg="#E2E8F0", fg="#334155", cursor="hand2")
+        sel_all.pack(side="left"); sel_none.pack(side="left", padx=6)
+
+        wrap = tk.Frame(win, bg="white", highlightbackground="#E2E8F0", highlightthickness=1)
+        wrap.pack(fill="both", expand=True, padx=12, pady=8)
+        canvas = tk.Canvas(wrap, bg="white", highlightthickness=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg="white")
+        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win_id, width=e.width))
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True); sb.pack(side="right", fill="y")
+        def _wheel(e):
+            if canvas.winfo_exists():
+                canvas.yview_scroll(int(-e.delta / 120), "units")
+        canvas.bind_all("<MouseWheel>", _wheel)                       # 全程可滚，不再随移入移出失效
+        canvas.bind("<Destroy>", lambda e: canvas.unbind_all("<MouseWheel>"))
+
+        save_row = tk.Frame(win, bg="#F4F6FB"); save_row.pack(fill="x", padx=12, pady=(0, 4))
+        tk.Label(save_row, text="文案保存到：", bg="#F4F6FB", font=("微软雅黑", 9)).pack(side="left")
+        tdir_lbl = tk.Label(save_row, text=self.transcript_dir, bg="#F4F6FB",
+                            fg="#3B82F6", cursor="hand2", font=("微软雅黑", 9))
+        tdir_lbl.pack(side="left")
+        def choose_tdir(_e=None):
+            d = filedialog.askdirectory(initialdir=self.transcript_dir or self.save_path, parent=win)
+            if d:
+                self.transcript_dir = d
+                tdir_lbl.config(text=d if len(d) < 46 else "..." + d[-43:])
+                self._save_config()
+        tdir_lbl.bind("<Button-1>", choose_tdir)
+        tk.Label(save_row, text="  点击修改 · 完成后自动打开", bg="#F4F6FB",
+                 font=("微软雅黑", 8), fg="#94A3B8").pack(side="left")
+
+        go = tk.Button(win, text="开始提取选中的文案", bg="#7C3AED", fg="white",
+                       relief="flat", cursor="hand2", pady=6, font=("微软雅黑", 10, "bold"))
+        go.pack(pady=(0, 10), padx=12, fill="x")
+
+        items = []   # (url, vid_id, title_var, sel_var)
+
+        def update_count():
+            n = sum(v.get() for *_, v in items)
+            cnt_lbl.config(text=f"已选 {n} / {len(items)}")
+
+        def add_rows(links):
+            for w in inner.winfo_children():
+                w.destroy()
+            items.clear()
+            for idx, (vid, vurl) in enumerate(links, 1):
+                sel = tk.IntVar(value=1)
+                tvar = tk.StringVar(value=f"{idx}. {vid}")
+                cb = tk.Checkbutton(inner, variable=sel, textvariable=tvar, bg="white",
+                                    anchor="w", font=("微软雅黑", 9), command=update_count,
+                                    activebackground="white", selectcolor="white")
+                cb.grid(row=idx, column=0, sticky="w", padx=6, pady=1)
+                items.append((vurl, vid, tvar, sel))
+            update_count()
+            inner.update_idletasks()
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.yview_moveto(0)
+            ext_btn.config(state="normal", text="提取全部视频")
+            # 后台拉标题
+            threading.Thread(target=lambda: self._batch_fetch_titles(items), daemon=True).start()
+
+        def do_extract():
+            hp = url_var.get().strip()
+            if not hp:
+                messagebox.showinfo("提示", "请先粘贴 UP主主页链接", parent=win)
+                return
+            ext_btn.config(state="disabled", text="提取中…")
+            threading.Thread(
+                target=lambda: self._batch_list_links(hp, lambda lk: self.root.after(0, lambda: add_rows(lk)), win),
+                daemon=True).start()
+
+        def start_go():
+            if getattr(self, "_batch_running", False):    # 运行中 → 停止
+                self._cancel = True
+                self.set_status("⏳ 正在停止…（完成当前视频后停止）")
+                return
+            chosen = [(u, t.get()) for (u, _id, t, s) in items if s.get()]
+            if not chosen:
+                messagebox.showinfo("提示", "请至少勾选一个视频", parent=win)
+                return
+            self._cancel = False
+            self._batch_running = True
+            go.config(text="⏹ 停止", bg="#EF4444", activebackground="#DC2626")
+            threading.Thread(target=lambda: self._batch_run(chosen, win, go), daemon=True).start()
+
+        ext_btn.config(command=do_extract)
+        sel_all.config(command=lambda: ([v.set(1) for *_, v in items], update_count()))
+        sel_none.config(command=lambda: ([v.set(0) for *_, v in items], update_count()))
+        go.config(command=start_go)
+
+    def _batch_list_links(self, homepage, on_done, win):
+        ck = self._get_cookie_args(homepage) or []
+        try:
+            r = subprocess.run(
+                [sys.executable, "-m", "yt_dlp", "--flat-playlist", "--no-warnings",
+                 "--print", "%(id)s\t%(url)s", homepage] + ck,
+                capture_output=True, text=True, encoding="utf-8", errors="ignore",
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            links = []
+            for line in (r.stdout or "").splitlines():
+                if "\t" not in line:
+                    continue
+                vid, vurl = line.split("\t", 1)
+                vid = vid.strip()
+                vurl = vurl.strip()
+                if not vurl or vurl == "NA":
+                    vurl = (f"https://www.bilibili.com/video/{vid}"
+                            if vid.startswith("BV") else vid)
+                if vid:
+                    links.append((vid, vurl))
+            if not links:
+                self.root.after(0, lambda: messagebox.showerror(
+                    "提取失败", "没解析到视频，请确认是 UP主主页链接、cookies 有效", parent=win))
+            on_done(links)
+        except Exception as e:
+            self.root.after(0, lambda: messagebox.showerror("提取失败", str(e), parent=win))
+
+    def _batch_fetch_titles(self, items):
+        """B站：用 view 接口补全标题（多线程）"""
+        try:
+            import requests
+            from concurrent.futures import ThreadPoolExecutor
+        except Exception:
+            return
+        def one(it):
+            vurl, vid, tvar, _sel = it
+            if not vid.startswith("BV"):
+                return
+            try:
+                rr = requests.get("https://api.bilibili.com/x/web-interface/view",
+                                  params={"bvid": vid},
+                                  headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                                                         "AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+                                           "Referer": "https://www.bilibili.com/"},
+                                  timeout=8)
+                title = rr.json().get("data", {}).get("title", "")
+                if title:
+                    idx = tvar.get().split(".", 1)[0]
+                    self.root.after(0, lambda t=f"{idx}. {title}": tvar.set(t))
+            except Exception:
+                pass
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            ex.map(one, list(items))
+
+    def _batch_run(self, chosen, win, go_btn):
+        import tempfile, shutil, datetime
+        total = len(chosen)
+        base_dir = self.transcript_dir or self.record_dir
+        out_root = os.path.join(base_dir, "批量文案_" +
+                                datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
+        os.makedirs(out_root, exist_ok=True)
+        results, fails = [], []
+        self.root.after(0, lambda: self._set_text(""))
+        self.set_progress(0)
+        for i, (url, title) in enumerate(chosen, 1):
+            if self._cancel:
+                break
+            self.set_status(f"⏳ 批量提取 {i}/{total}：{title[:24]}")
+            self.set_progress((i - 1) / total * 100)
+            tmp = tempfile.mkdtemp(prefix="vd_batch_")
+            try:
+                ck = self._get_cookie_args(url) or []
+                text, ok, reason = self._fetch_transcript(url, ck, tmp)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+            if ok and text:
+                results.append((i, title, url, text))
+                safe = re.sub(r'[\\/:*?"<>|]', "_", title)[:40] or f"video_{i}"
+                try:
+                    with open(os.path.join(out_root, f"{i:02d}_{safe}.txt"), "w", encoding="utf-8") as f:
+                        f.write(f"{title}\n{url}\n\n{text}\n")
+                except Exception:
+                    pass
+            else:
+                fails.append((title, url, reason))
+            self.set_progress(i / total * 100)
+
+        parts = [f"══════ 批量文案 · 选{total}个 / 成功{len(results)} / 失败{len(fails)} ══════\n"]
+        for i, title, url, text in results:
+            parts.append(f"▶ {i}. {title}\n{url}\n{text}\n")
+        if fails:
+            parts.append(f"\n──────── ❌ 失败清单（{len(fails)}个）────────")
+            for title, url, reason in fails:
+                parts.append(f"· {title}  {url}  —— {reason}")
+            try:
+                with open(os.path.join(out_root, "_失败清单.txt"), "w", encoding="utf-8") as f:
+                    f.write("\n".join(f"{t}\t{u}\t{r}" for t, u, r in fails))
+            except Exception:
+                pass
+        combined = "\n".join(parts)
+        self.root.after(0, lambda: self._set_text(combined))
+        self.set_progress(100)
+        tag = "⏹ 已停止" if self._cancel else "✅ 批量完成"
+        self.set_status(f"{tag}：成功 {len(results)}，失败 {len(fails)}")
+        self._cancel = False
+        self._batch_running = False
+        self._play_done_sound()
+        self._open_folder(out_root)
+        self.root.after(0, lambda: go_btn.config(
+            state="normal", text="开始提取选中的文案",
+            bg="#7C3AED", activebackground="#6D28D9"))
+
     def _transcribe_with_groq(self, audio_path):
         """返回 (text: str, segments: [(start, end, text)])"""
         try:
@@ -1960,6 +2624,7 @@ class VideoDownloader:
                       "response_format": "verbose_json"},
                 timeout=60,
             )
+        self._update_groq_quota(resp.headers)
         if resp.status_code == 200:
             data = resp.json()
             text = data.get("text", "").strip()
@@ -2073,6 +2738,7 @@ class VideoDownloader:
             },
             timeout=60,
         )
+        self._update_groq_quota(resp.headers)
         if resp.status_code == 200:
             return resp.json()["choices"][0]["message"]["content"].strip()
         raise Exception(f"Groq Vision 错误 {resp.status_code}: {resp.text[:300]}")
@@ -2201,6 +2867,7 @@ class VideoDownloader:
                   "temperature": 0.3, "max_tokens": max_tokens},
             timeout=60,
         )
+        self._update_groq_quota(resp.headers)
         if resp.status_code == 200:
             return resp.json()["choices"][0]["message"]["content"].strip()
         raise Exception(f"Groq 错误 {resp.status_code}: {resp.text[:200]}")
@@ -2338,6 +3005,46 @@ class VideoDownloader:
     def set_status(self, text):
         self.root.after(0, lambda: self.status_var.set(text))
 
+    def _update_groq_quota(self, headers):
+        """从 Groq 响应头读取剩余请求额度，更新进度条"""
+        try:
+            lim = int(headers.get("x-ratelimit-limit-requests", 0))
+            rem = int(headers.get("x-ratelimit-remaining-requests", -1))
+            reset = headers.get("x-ratelimit-reset-requests", "")
+            if lim <= 0 or rem < 0:
+                return
+            pct = rem / lim * 100
+            color = "#10B981" if pct > 30 else ("#F59E0B" if pct > 10 else "#EF4444")
+            def _do():
+                try:
+                    ttk.Style().configure("quota.Horizontal.TProgressbar", background=color)
+                    self.quota_bar["value"] = pct
+                    self.quota_lbl.config(text=f"{rem}/{lim} 次" + (f" · {reset}后重置" if reset else ""))
+                except Exception:
+                    pass
+            self.root.after(0, _do)
+        except Exception:
+            pass
+
+    def _probe_groq_quota(self):
+        """启动时用一小段静音探测一次，立刻显示额度"""
+        if not self.groq_api_key:
+            return
+        try:
+            import io, wave, requests
+            buf = io.BytesIO()
+            w = wave.open(buf, "wb"); w.setnchannels(1); w.setsampwidth(2)
+            w.setframerate(16000); w.writeframes(b"\x00" * 32000); w.close()
+            r = requests.post(
+                "https://api.groq.com/openai/v1/audio/transcriptions",
+                headers={"Authorization": f"Bearer {self.groq_api_key}"},
+                files={"file": ("a.wav", buf.getvalue(), "audio/wav")},
+                data={"model": "whisper-large-v3-turbo", "response_format": "text"},
+                timeout=20)
+            self._update_groq_quota(r.headers)
+        except Exception:
+            pass
+
     def _play_done_sound(self):
         """下载/识别完成时播放提示音（异步，不阻塞）"""
         def _beep():
@@ -2348,6 +3055,51 @@ class VideoDownloader:
             except Exception:
                 pass
         threading.Thread(target=_beep, daemon=True).start()
+
+    def _toggle_theme(self):
+        if (self.extracting or getattr(self, "_batch_running", False)
+                or self.recording or self.live_on or self.screen_recording):
+            messagebox.showinfo("提示", "正在录制/识别中，完成后再切换主题")
+            return
+        self.dark_mode = not self.dark_mode
+        self._save_config()
+        self._rebuild_ui()
+
+    def _rebuild_ui(self):
+        text, url = "", ""
+        files = self.local_file_paths[:]
+        segs = self._last_segments
+        try:
+            text = self.text_area.get("1.0", "end")
+            url = self.url_var.get()
+        except Exception:
+            pass
+        for w in self.root.winfo_children():
+            try:
+                w.destroy()
+            except Exception:
+                pass
+        self.root.configure(bg="#1E1E2E" if self.dark_mode else "#f5f5f5")
+        self.setup_ui()
+        self.local_file_paths = files
+        self._last_segments = segs
+        try:
+            self.url_var.set(url)
+            self._refresh_file_list()
+            self._set_text(text.strip())
+        except Exception:
+            pass
+        self.set_status("✅ 已切换" + ("深色" if self.dark_mode else "浅色") + "模式")
+
+    def _on_close(self):
+        try:
+            self._save_config()       # 记住窗口大小/深色模式等
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
     def run(self):
         self.root.mainloop()
